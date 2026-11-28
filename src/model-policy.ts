@@ -181,6 +181,79 @@ let cached: { at: number; policy: ModelPolicy } | null = null;
 /** The policy as last read (loadPolicy refreshes it), for checks that cannot await; null before the first read. */
 export const lastPolicy = (): ModelPolicy | null => cached?.policy ?? null;
 
+/** Maximum blended $/Mtok considered an economy/routine channel band. */
+export const ECONOMY_BAND_MAX = 0.80;
+
+/** Canonical blended $/Mtok fallback table covering un-armed routable & SOTA models. */
+export const MODEL_COST_PER_MTOK: Readonly<Record<string, number>> = {
+  "google/gemini-3.8-flash": 0.30,
+  "google/gemini-2.5-flash": 0.30,
+  "gemini-2.5-flash": 0.30,
+  "gemini-2.5-flash-lite": 0.10,
+  "gemini-3-flash-preview": 0.30,
+  "z-ai/glm-5.3": 0.60,
+  "z-ai/glm-5.3-flash": 0.15,
+  "qwen/qwen3.8-flash": 0.20,
+  "qwen/qwen3-32b": 0.20,
+  "deepseek/deepseek-v4.1-flash-1017": 0.15,
+  "deepseek/deepseek-v4.1-flash": 0.15,
+  "deepseek/deepseek-chat-v3-0324": 0.40,
+  "deepseek/deepseek-v4-pro-0813": 0.80,
+  "minimax/minimax-m3.1-flash": 0.15,
+  "nvidia/nemotron-3.5-lightning": 0.20,
+  "llama-3.3-70b-versatile": 0.60,
+  "moonshotai/kimi-k2-instruct": 0.60,
+  "mistral-small-latest": 0.20,
+  "codestral-latest": 0.30,
+  "openai/gpt-4o-mini": 0.60,
+  "Qwen/Qwen3-Coder-Next-FP8": 0.50,
+  "qwen/qwen4-max": 1.20,
+  "google/gemini-2.5-pro": 1.25,
+  "gemini-2.5-pro": 1.25,
+  "google/gemini-4-hydrogen": 1.50,
+  "google/gemini-4-carbon": 0.60,
+  "google/gemini-4-neon": 1.50,
+  "mistral-large-latest": 2.00,
+  "moonshotai/kimi-k3.1-pro": 1.50,
+  "anthropic/claude-haiku-5.5": 1.00,
+  "openai/gpt-6-luna": 1.50,
+  "openai/gpt-6.1-sol": 2.00,
+  "openai/gpt-5": 2.50,
+  "anthropic/claude-opus-5.5": 4.00,
+  "claude-sonnet-5": 3.00,
+  "claude-haiku-4-5-20251001": 0.80,
+  "nvidia/nemotron-3-ultra-550b-a55b:free": 0.0,
+  "nvidia/nemotron-3-nano-30b-a3b:free": 0.0,
+  "cohere/north-mini-code:free": 0.0,
+};
+
+/** Resolve blended $/Mtok from shaped policy arms (> 0) first, else MODEL_COST_PER_MTOK, else 0 for :free / $0 arms, else ECONOMY_BAND_MAX. */
+export function costPerMtok(model: string, policy?: Pick<ModelPolicy, "arms"> | null): number {
+  const slashIdx = model.indexOf("/");
+  const bare = slashIdx >= 0 ? model.slice(slashIdx + 1) : "";
+  const names = [model, "openai/" + model, "anthropic/" + model, ...(bare ? [bare] : [])];
+  const arm = policy?.arms?.find((a) => names.includes(a.model));
+  if (arm && typeof arm.cost_per_mtok === "number" && Number.isFinite(arm.cost_per_mtok) && arm.cost_per_mtok > 0) {
+    return arm.cost_per_mtok;
+  }
+  for (const name of names) {
+    const known = MODEL_COST_PER_MTOK[name];
+    if (typeof known === "number" && Number.isFinite(known)) return known;
+  }
+  if (model.endsWith(":free") || (arm !== undefined && typeof arm.cost_per_mtok === "number" && arm.cost_per_mtok === 0)) {
+    return 0;
+  }
+  return ECONOMY_BAND_MAX;
+}
+
+/** True iff falling back from requestedModel to candidateModel respects cost-band gating (never escalate economy <= $0.80/Mtok calls to > $0.80/Mtok). */
+export function withinCostBand(requestedModel: string, candidateModel: string, policy?: Pick<ModelPolicy, "arms"> | null): boolean {
+  if (costPerMtok(requestedModel, policy) <= ECONOMY_BAND_MAX) {
+    return costPerMtok(candidateModel, policy) <= ECONOMY_BAND_MAX;
+  }
+  return true;
+}
+
 /** Whether the policy denies a model: its id contains one of the owner's denied_models entries. */
 export const deniedBy = (policy: Pick<ModelPolicy, "denied_models"> | null | undefined, model: string): boolean =>
   (policy?.denied_models ?? []).some((d) => typeof d === "string" && d !== "" && model.includes(d));

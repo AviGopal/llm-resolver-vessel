@@ -7,7 +7,7 @@
 // write (recordArmOutcome), which is recorded instead of persisted.
 import { loadIndexDeclarations } from "./index-fn-harness";
 import * as providerErrors from "./provider-errors";
-import { servedArmOf, fallbackWalkOrder } from "./model-policy";
+import { servedArmOf, fallbackWalkOrder, withinCostBand, lastPolicy, costPerMtok, ECONOMY_BAND_MAX } from "./model-policy";
 import { gateLogLine } from "./provider-standing";
 import { dispatchKeyOf } from "./dispatch-budget";
 
@@ -101,7 +101,7 @@ export function completionChain(opts: ChainOptions): Chain {
   };
   const stubs: Record<string, unknown> = {
     ...providerErrors,
-    servedArmOf, fallbackWalkOrder, gateLogLine, dispatchKeyOf,
+    servedArmOf, fallbackWalkOrder, withinCostBand, lastPolicy, costPerMtok, ECONOMY_BAND_MAX, gateLogLine, dispatchKeyOf,
     console: { log() {}, warn() {}, error() {} },
     process: { env: {} },
     VESSEL_ID: "llm-resolver-vessel-test",

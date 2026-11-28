@@ -52,6 +52,7 @@ function world(o: { claude?: boolean; cold?: boolean; wire?: boolean; openai?: b
     loadPolicy: async () => ({ arms: [...(o.wire === false ? [] : [PAID, FREE]), ...(o.claude ? [CLAUDE] : [])].map((model) => ({ model })) }),
     isFailoverError, isEmptyCompletion, emptyArmsOf, withEmptyArms, coolingRefusal, DEFAULT_MODEL: CLAUDE,
     readGateParams: async () => ({}), readFallbackOrder: async () => [], fallbackWalkOrder: (keys: string[]) => keys,
+    withinCostBand: () => true, lastPolicy: () => null,
     providerStanding: { admit: () => true, recordFallback() {}, entry: () => ({}), providerOf: () => null },
     selectArm: async (_t: string, models: string[]) => (models.length > 0 ? { model: models[0] } : null),
     reasonOf: (e: unknown) => ({ message: String(e) }),
@@ -120,7 +121,7 @@ describe("a lane refused at the provider level is held until a probe to it is se
     await w.at(11 * MIN);
     expect(w.advertised()).toBe(true);
     expect([w.fns.isModelWilling(PAID), w.fns.isModelWilling(FREE)]).toEqual([false, true]);
-    expect(w.probes.map((p) => [p.model, p.max_tokens])).toEqual([[PAID, 16], [FREE, 16]]);
+    expect(w.probes.map((p) => [p.model, p.max_tokens])).toEqual([[PAID, 256], [FREE, 256]]);
   });
 
   test("[MUST-FAIL] an unreachable lane is held too, past its short window", async () => {
@@ -326,7 +327,7 @@ describe("each call site that cools a lane for a provider's refusal holds it", (
     await ask(w, "gpt-test");
     expect(w.fns.inCooldown("openai")).toBe(true);
     await w.at(11 * MIN);
-    expect(w.probes.at(-1)).toMatchObject({ client: "openai", max_tokens: 16 });
+    expect(w.probes.at(-1)).toMatchObject({ client: "openai", max_tokens: 256 });
     expect(w.probes.at(-1)?.model).toBeUndefined();
     expect(w.fns.inCooldown("openai")).toBe(false);
   });

@@ -14,7 +14,7 @@ import * as providerErrors from "./provider-errors";
 import * as emptyCompletion from "./empty-completion";
 import * as exhaustionReason from "./exhaustion-reason";
 import * as stopReason from "./stop-reason";
-import { fallbackWalkOrder } from "./model-policy";
+import { fallbackWalkOrder, withinCostBand, lastPolicy } from "./model-policy";
 import { dispatchKeyOf } from "./dispatch-budget";
 
 type Turn = Record<string, unknown> | Error;
@@ -78,7 +78,7 @@ function hygieneChain(opts: HygieneChainOptions) {
     ...emptyCompletion,
     ...exhaustionReason,
     ...stopReason,
-    fallbackWalkOrder,
+    fallbackWalkOrder, withinCostBand, lastPolicy,
     dispatchKeyOf,
     console: {
       log() {},

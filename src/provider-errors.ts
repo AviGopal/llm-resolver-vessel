@@ -117,6 +117,8 @@ export const isUnreachableProviderError = (e: unknown): boolean => {
     m.includes("timed out") ||
     m.includes("timeouterror") ||
     m.includes("terminated") ||
+    // Upstream OpenRouter / wire HTTP 400 bare provider errors must cool & fail over instead of burning retries.
+    m.includes("provider returned error") ||
     // Gateway/edge unavailability (Cloudflare Tunnel origin down, vLLM loading
     // weights) — standalone status codes only, regex-guarded so a token count
     // like "50231" cannot false-positive. Includes Cloudflare's origin-error

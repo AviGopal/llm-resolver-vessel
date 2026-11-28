@@ -47,7 +47,7 @@ import { unwrapPointerBody } from "./pointer-body";
 import { isExhaustedProviderError, isUnreachableProviderError, isFailoverError, isUnauthenticatedProviderError, isPermanentModelError, escalatedCooldownMs } from "./provider-errors.js";
 import { isBlankText, reasoningPresent, emptyCompletionRefusal, isEmptyCompletion, emptyArmsOf, withEmptyArms, completionAnswered, emptyArmsToCharge } from "./empty-completion";
 import { wireStopReason } from "./stop-reason";
-import { selectArm, recordArmOutcome, servedArmOf, readGateParams, setProviderStanding, readFallbackOrder, fallbackWalkOrder, loadPolicy, lastPolicy, deniedBy, llmModelPolicyHandler, llmModelPolicyWriteHandler, ensureArmsForModels, repriceSeededArm, readMaxInputTokensPerDispatch } from "./model-policy.js";
+import { selectArm, recordArmOutcome, servedArmOf, readGateParams, setProviderStanding, readFallbackOrder, fallbackWalkOrder, loadPolicy, lastPolicy, deniedBy, ECONOMY_BAND_MAX, costPerMtok, withinCostBand, llmModelPolicyHandler, llmModelPolicyWriteHandler, ensureArmsForModels, repriceSeededArm, readMaxInputTokensPerDispatch } from "./model-policy.js";
 import { DispatchLedger, budgetedProviderCall, checkDispatchBudget, dispatchBudgetRefusal, dispatchKeyOf } from "./dispatch-budget.js";
 import { decideLastResort } from "./last-resort.js";
 import { providerStanding, gateLogLine, type StandingEntry } from "./provider-standing.js";
@@ -969,7 +969,7 @@ const markModelExhausted = (m: string, why: string, ms: number = EXHAUSTION_COOL
 // another window. One pending probe per lane; a held mark always leaves one pending (at its lane's window end).
 // max_tokens is the smallest some providers accept (a smaller one is
 // refused as a bad request, which would read as no recovery).
-const PROBE_BODY = { type: "llm_completion", prompt: "Reply with OK.", max_tokens: 16 } as const;
+const PROBE_BODY = { type: "llm_completion", prompt: "Reply with OK.", max_tokens: 256 } as const;
 const probeTimers = new Map<string, unknown>();
 const scheduleProbe = (key: string, ms: number): void => {
   if (probeTimers.has(key)) return;
@@ -1037,6 +1037,9 @@ const walkFallbackModels = async (
   for (const fbModel of order) {
     const client = modelClientMap.get(fbModel);
     if (!client || tried.has(fbModel) || inModelCooldown(fbModel) || isDenied(fbModel)) continue;
+    // Cost-banded fallback: never silently escalate routine <=$0.80/Mtok calls to $2-$4/Mtok models.
+    const activePolicy = typeof lastPolicy === "function" ? lastPolicy() : null;
+    if (typeof withinCostBand === "function" && !withinCostBand(body.model ?? fromModel, fbModel, activePolicy)) continue;
     // A provider held out by its standing (free cap, or N 402s, in the shaped window) is not
     // re-tried on every cooldown expiry: at most one probe per window (provider-standing.ts).
     if (!providerStanding.admit(fbModel, Date.now(), gate)) continue;
@@ -1199,18 +1202,27 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
     // (and, when none do locally, to the de-advertise path so discovery routes to a peer
     // that can serve). This neutralises every hardcoded caller pin at the choke point.
     const pm = body.model as string;
-    const wireLive = modelClientMap.has(pm) && !inModelCooldown(pm) && !isDenied(pm);
-    const prov = pickProvider(pm, body.provider);
-    const provLive = prov !== null && !inCooldown(prov) && !isDenied(pm);
+    const wireClient = modelClientMap.get(pm);
+    const wireLive = wireClient !== undefined && !inModelCooldown(pm) && !inCooldown(providerKeyOf(wireClient)) && !isDenied(pm) && !isRunpodCold(pm);
+    const prov = wireClient || (pm.includes("/") && !pm.toLowerCase().startsWith("anthropic/")) ? null : pickProvider(pm, body.provider);
+    const provLive = prov !== null && !inCooldown(prov) && !inModelCooldown(pm) && !isDenied(pm);
     if (wireLive || provLive) return llmCompletionHandler(ctx);
     // pinned arm is dry → drop the pin and select a live arm by policy below.
   }
   // Willing set = every policy arm this resolver can route RIGHT NOW (law 1: the
   // selectable pool is derived+filtered, not a frozen subset). loadPolicy is cached.
   const policyForWilling = await loadPolicy();
-  const availableModels = policyForWilling.arms.map((a) => a.model).filter((m) => isModelWilling(m));
+  const pinnedModel = pinned ? (body.model as string) : undefined;
+  const availableModels = policyForWilling.arms
+    .map((a) => a.model)
+    .filter((m) => isModelWilling(m) && (pinnedModel === undefined || withinCostBand(pinnedModel, m, policyForWilling)));
   const sel = await selectArm(body.task_type, availableModels);
   if (!sel) {
+    // Economy pins must not fall through to decideLastResort or cool healthy frontier lanes when only <=$0.80/Mtok arms are dry;
+    // delegate to llmCompletionHandler so in-band routable fallbacks or honest refusal are returned cleanly.
+    if (pinnedModel !== undefined && costPerMtok(pinnedModel, policyForWilling) <= ECONOMY_BAND_MAX) {
+      return llmCompletionHandler(ctx);
+    }
     // NOTHING was selectable. The handler below would then fall through to
     // `body.model ?? DEFAULT_MODEL` and dial the default BLINDLY — which is
     // exactly how a credit-dead default kept being called in a tight loop
@@ -1464,26 +1476,37 @@ const llmCompletionMeteredHandler: ResolverHandler = async (ctx) => {
   for (const w of [spendCurrent, spendSinceStart]) countOutcome(w.outcomes ??= {}, result, (ctx.body as LlmCompletionRequest | undefined)?.model);
   try {
     const r = result as Record<string, unknown>;
-    const usage = r.usage as { input_tokens?: number; output_tokens?: number; cost_usd?: number } | undefined;
-    // An empty completion spent its tokens too (it carries usage), so it is metered like an answer.
-    if ((r.resolved === true || isEmptyCompletion(r)) && usage && typeof usage === "object") {
+    // An empty completion spent its tokens too, so guarantee usage: { input_tokens, output_tokens, cost_usd } for both.
+    if (r.resolved === true || isEmptyCompletion(r)) {
+      const usage = (r.usage && typeof r.usage === "object"
+        ? r.usage
+        : (r.usage = {})) as { input_tokens?: number; output_tokens?: number; cost_usd?: number };
       const body = ctx.body as LlmCompletionRequest;
-      const model = typeof r.model === "string" ? r.model : String(body.model ?? DEFAULT_MODEL);
-      const inTok = Number(usage.input_tokens ?? 0);
-      const outTok = Number(usage.output_tokens ?? 0);
-      if (typeof usage.cost_usd !== "number" || !Number.isFinite(usage.cost_usd)) {
-        // Wire paths strip "openai/" and "anthropic/" from the served model id; arms keep them.
-        const names = [model, "openai/" + model, "anthropic/" + model];
-        const arm = (await loadPolicy()).arms.find((a) => names.includes(a.model));
-        usage.cost_usd = ((inTok + outTok) / 1e6) * (arm?.cost_per_mtok ?? 0);
+      const model = typeof r.served_model === "string" && r.served_model.length > 0
+        ? r.served_model
+        : (typeof r.model === "string" ? r.model : String(body.model ?? DEFAULT_MODEL));
+      const rawIn = Number(usage.input_tokens ?? 0);
+      const inTok = Number.isFinite(rawIn) && rawIn > 0 ? rawIn : estimateInputTokens(body.prompt, body.system, body.tools);
+      const rawOut = Number(usage.output_tokens ?? 0);
+      const outTok = Number.isFinite(rawOut) && rawOut >= 0 ? rawOut : 0;
+      usage.input_tokens = inTok;
+      usage.output_tokens = outTok;
+      let costUsd = typeof usage.cost_usd === "number" && Number.isFinite(usage.cost_usd) && usage.cost_usd >= 0
+        ? usage.cost_usd
+        : -1;
+      if (costUsd < 0 || costUsd === 0) {
+        const policy = await loadPolicy();
+        const rate = costPerMtok(model, policy);
+        costUsd = costUsd < 0 || rate > 0 ? ((inTok + outTok) / 1e6) * rate : 0;
       }
+      usage.cost_usd = costUsd;
       const key = {
         model, provider: String(r.provider ?? "unknown"), task_type: body.task_type ?? "unknown",
         caller: typeof body.caller === "string" && body.caller.length > 0 ? body.caller : "unknown",
       };
       rollSpendWindow(Date.now());
-      addSpend(spendCurrent, key, inTok, outTok, usage.cost_usd);
-      addSpend(spendSinceStart, key, inTok, outTok, usage.cost_usd);
+      addSpend(spendCurrent, key, inTok, outTok, costUsd);
+      addSpend(spendSinceStart, key, inTok, outTok, costUsd);
     }
   } catch (err) {
     console.warn("[llm-resolver-vessel] spend accounting failed (non-fatal)", err instanceof Error ? err.message : String(err));
