@@ -1,35 +1,5 @@
 import { validateCompletionRequest, recordMalformedRequest, malformedRequestSummary } from "./request-validation";
 
-/**
- * llm-resolver-vessel — multi-provider LLM resolver vessel (port 8220).
- *
- * Spec: openspec/changes/2026-05-23-substrate-explicit-vessels Phase 2, tasks 2.1–2.3.
- *
- * Advertises shapes: llm_completion, llmCompletion
- * Registers with discovery-vessel at http://127.0.0.1:8100
- *
- * Resolver contract:
- *   POST /resolve
- *   { "type": "llm_completion",
- *     "prompt": string,
- *     "model"?: string,          // e.g. "claude-sonnet-4-6", "gpt-4o", "llama3.2"
- *     "provider"?: string,       // explicit override: "anthropic" | "openai" | "auto"
- *     "max_tokens"?: number,
- *     "system"?: string,
- *     "tools"?: AnthropicToolDef[] }
- *
- * Provider routing (auto mode):
- *   ANTHROPIC_API_KEY set → Anthropic for claude-* models
- *   OPENAI_API_KEY set    → OpenAI-compatible for everything else
- *     OPENAI_BASE_URL override enables:
- *       Ollama:     http://localhost:11434/v1  (OPENAI_API_KEY=ollama)
- *       LM Studio:  http://localhost:1234/v1   (OPENAI_API_KEY=lm-studio)
- *       Groq:       https://api.groq.com/openai/v1
- *       Together:   https://api.together.xyz/v1
- *       vLLM:       http://<host>:8000/v1
- *       Any other OpenAI-compatible endpoint
- */
-
 import { coolingRefusal, markedUntil } from "./model-cooldown";
 import { countOutcome } from "./call-outcome";
 import { advertiseQuota, advertisementChange, completionQuota, makeLatest, makeResumeScheduler, nextResyncInMs, timedExpiries } from "./advertisement-resume";
@@ -52,18 +22,11 @@ import { DispatchLedger, budgetedProviderCall, checkDispatchBudget, dispatchBudg
 import { decideLastResort } from "./last-resort.js";
 import { providerStanding, gateLogLine, type StandingEntry } from "./provider-standing.js";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Configuration
-// ─────────────────────────────────────────────────────────────────────────────
-
 const PORT = parseInt(process.env.PORT ?? "8220", 10);
 const VESSEL_ID = process.env.LLM_RESOLVER_VESSEL_ID ?? process.env.VESSEL_ID ?? "llm-resolver-vessel";
 const DISCOVERY_ENDPOINT = process.env.DISCOVERY_VESSEL_ENDPOINT ?? "http://127.0.0.1:8100";
 const API_KEY = process.env.LLM_RESOLVER_VESSEL_API_KEY ?? process.env.METABOB_API_KEY;
 
-// Provider config
-// Env values arrive quoted from some generators (VAR="") - a quote-only or empty
-// value must read as ABSENT, or we construct clients with bogus credentials.
 function cleanEnv(v: string | undefined): string | undefined {
   const t = (v ?? "").trim().replace(/^["']+|["']+$/g, "").trim();
   return t.length > 0 ? t : undefined;
@@ -77,20 +40,14 @@ const LLM_PINNED_PROVIDER = cleanEnv(process.env.LLM_PINNED_PROVIDER) ?? null;
 const DEFAULT_MODEL = cleanEnv(process.env.LLM_DEFAULT_MODEL) ?? "claude-sonnet-5";
 const DEFAULT_MAX_TOKENS = 4096;
 
-// Retired Anthropic model ids that callers still hardcode and that 404 at the API.
 const RETIRED_ANTHROPIC_MODEL_IDS = new Set(["claude-sonnet-4-20250514"]);
 
-// Model prefixes that always route to the OpenAI-compatible path.
 const OPENAI_MODEL_PREFIXES = [
   "gpt-", "o1-", "o3-", "o4-",
   "llama", "mistral", "mixtral", "gemma", "phi-",
   "qwen", "deepseek", "yi-", "command-", "nova-", "qwenvn",
   "whisper-", "tts-", "dall-e-",
 ];
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Client initialisation
-// ─────────────────────────────────────────────────────────────────────────────
 
 let anthropic: Anthropic | null = null;
 let openaiClient: OpenAI | null = null;
@@ -112,96 +69,34 @@ if (OPENAI_API_KEY) {
   console.warn("[llm-resolver-vessel] Neither ANTHROPIC_API_KEY nor OPENAI_API_KEY set. All resolve calls will fail.");
 }
 
-// RunPod Serverless — a vendor wire host (api.runpod.ai) whose path carries a
-// per-deployment endpoint id, so only the id, the served model ids and the key
-// are operator input; the URL shape is fixed and belongs in the registry below
-// like any other vendor. Distinct from the VLLM_* self-hosted forms further
-// down, which point at a per-instance hostname behind a tunnel.
-//
-// This capacity SCALES TO ZERO. When no worker is up, the first request pays an
-// image-pull + engine-load tail measured at 20-40 min on these baked images —
-// so the arm is only offered while some worker is already warm (see
-// isRunpodCold / isModelWilling). cost_per_mtok is therefore the honest WARM
-// price; "cold" is expressed as not-routable, never as an inflated price,
-// because the policy's cost term is bounded (cost_weight, 0.25) while a Beta
-// draw spans [0,1] — a merely-expensive cold arm would still be explored, and
-// each such pick would burn a 20-40 min timeout and charge the loss to the
-// model's reach evidence rather than to the cold start.
 const RUNPOD_ENDPOINT_ID = cleanEnv(process.env.RUNPOD_ENDPOINT_ID);
-// Empty unless an endpoint is configured. The model-id default must NOT leak
-// out when RUNPOD_ENDPOINT_ID is unset: these ids also name models a self-hosted
-// VLLM_ENDPOINTS instance may serve, and a non-empty set here would gate that
-// perfectly-warm arm on the readiness of an endpoint that does not exist.
 const RUNPOD_MODELS = RUNPOD_ENDPOINT_ID
   ? (cleanEnv(process.env.RUNPOD_MODELS) ?? "Qwen/Qwen3-Coder-Next-FP8")
       .split(",").map((m) => m.trim()).filter(Boolean)
   : [];
-// Operator-tunable prior, NOT a measured rate: RunPod publishes no per-token
-// price for serverless (billing is GPU-seconds), so this seeds the arm in the
-// same band as the cheap hosted arms until real cost/throughput evidence lands.
-// Must fall back on a non-finite parse, not pass NaN through: NaN survives into
-// the arm, JSON.stringify writes it as null, and `cost_per_mtok ?? 0` then reads
-// back a ZERO-cost arm — the outbid-everything trap this design exists to avoid,
-// reachable from a single typo'd env var.
 const RUNPOD_COST_PER_MTOK = ((): number => {
   const n = Number(cleanEnv(process.env.RUNPOD_COST_PER_MTOK) ?? "0.35");
   return Number.isFinite(n) && n >= 0 ? n : 0.35;
 })();
 
-// OpenAI-wire-compatible provider registry: add a service as data, not a new code path.
-// defaultKey lets a keyless self-hosted endpoint (vLLM with no --api-key) still
-// construct an OpenAI client, which requires a non-empty apiKey string.
-// routeOnly: models in `models` that are routable (modelClientMap, fallback walk, explicit pins)
-// but get NO policy arm at startup, so selection cannot draw them until they have earned one.
 interface OpenAiWireProvider { id: string; baseURL: string; apiKeyEnv: string; models: string[]; defaultKey?: string; routeOnly?: string[]; }
 const OPENAI_WIRE_PROVIDERS: OpenAiWireProvider[] = [
-  // FUNDED quota providers (groq + mistral) placed HIGH so the exhaustion
-  // failover walk reaches them before the rate-limited openrouter-free / gemini
-  // lanes — under load the fleet was burning all four gemini models (each 45s
-  // cooling) before ever trying groq's llama-3.3, leaving the funded quota idle.
   { id: "groq", baseURL: "https://api.groq.com/openai/v1", apiKeyEnv: "GROQ_API_KEY",
     models: ["llama-3.3-70b-versatile", "moonshotai/kimi-k2-instruct", "qwen/qwen3-32b"] },
   { id: "mistral", baseURL: "https://api.mistral.ai/v1", apiKeyEnv: "MISTRAL_API_KEY",
     models: ["mistral-small-latest", "codestral-latest", "mistral-large-latest"] },
-  // OpenRouter serves arbitrary vendor/model ids - it is the catch-all for any
-  // slash-qualified model not explicitly mapped above (see resolve entry point).
-  // Free-tier openrouter models (verified live 2026-07-14) — the last-resort
-  // completion plane when both anthropic and chutes are credit-exhausted.
-  // Free slugs drift; keep several and let the exhaustion fallback walk them.
-  // PAID openrouter models first (verified live 2026-07-14, real balance) — the
-  // sustained-capacity plane: reliable non-reasoning models that don't burn the
-  // token budget on hidden reasoning the way the free reasoning models do, and
-  // no account-wide free daily cap. The :free models stay LAST as true
-  // last-resort (they 429 account-wide under load). Order within openrouter is a
-  // cold-start prior, not a learned policy — see gap
-  // tool-affordance-not-a-shaped-impulse / dispatch-time selection should be shaped.
   { id: "openrouter", baseURL: "https://openrouter.ai/api/v1", apiKeyEnv: "OPENROUTER_API_KEY",
     models: ["google/gemini-2.5-flash", "openai/gpt-4o-mini", "deepseek/deepseek-chat-v3-0324",
              "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3-nano-30b-a3b:free",
-             // `tencent/hy3:free` was listed here and is NOT offered by OpenRouter
-             // (verified against GET /api/v1/models, 400 models, 14 of them `:free`).
-             // A configured id the provider does not serve is a PHANTOM ARM: it can
-             // never succeed, yet it holds a policy posterior and burns a failover hop
-             // every time it is drawn. Replaced with a verified code-oriented free slug.
              "cohere/north-mini-code:free",
-             // Capable paid drafters (verified live on OpenRouter): reachable by policy selection for hard edits.
              "google/gemini-2.5-pro", "openai/gpt-5",
-             // Newer models, each id an exact slug in OpenRouter's public GET /api/v1/models
-             // (no :batch variants, no ~*-latest aliases). anthropic/ ids listed here are served
-             // through OpenRouter: registry membership puts them in modelClientMap, which every
-             // routing and willingness check reads before the direct-Anthropic prefix rule.
              "anthropic/claude-opus-5.5", "moonshotai/kimi-k3.1-pro", "openai/gpt-6.1-sol",
              "deepseek/deepseek-v4.1-flash-1017", "anthropic/claude-haiku-5.5", "deepseek/deepseek-v4.1-flash",
              "z-ai/glm-5.3-flash", "openai/gpt-6-luna", "minimax/minimax-m3.1-flash",
              "nvidia/nemotron-3.5-lightning",
-             // SOTA paid models (verified live against GET /api/v1/models on 2026-11-26):
-             // Gemini-type, DeepSeek/GLM-type, and FOSS (Qwen) coding/reasoning families.
              "google/gemini-3.8-flash", "google/gemini-4-hydrogen", "google/gemini-4-carbon",
              "google/gemini-4-neon", "deepseek/deepseek-v4-pro-0813", "z-ai/glm-5.3",
              "qwen/qwen3.8-flash", "qwen/qwen4-max"],
-    // Route-only until per-task correctness grading exists: a fresh alpha1/beta1 arm would be
-    // eligible for format-graded tasks it has never been graded on. Like `models`, a source
-    // constant (the same bootstrap debt as the routable set itself).
     routeOnly: ["anthropic/claude-haiku-5.5", "deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-flash",
                 "openai/gpt-6-luna", "minimax/minimax-m3.1-flash", "nvidia/nemotron-3.5-lightning",
                 "google/gemini-3.8-flash", "google/gemini-4-hydrogen", "google/gemini-4-carbon",
@@ -209,10 +104,6 @@ const OPENAI_WIRE_PROVIDERS: OpenAiWireProvider[] = [
                 "qwen/qwen3.8-flash", "qwen/qwen4-max"] },
   { id: "google", baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/", apiKeyEnv: "GOOGLE_API_KEY",
     models: ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3-flash-preview"] },
-  // LAST in the registry on purpose: the exhaustion failover walk reads this
-  // order (after any shaped llmModelPolicy.fallback_order), and scale-to-zero
-  // capacity is the one lane that must never be reached ahead of an always-on
-  // provider.
   ...(RUNPOD_ENDPOINT_ID ? [{
     id: "runpod-serverless",
     baseURL: `https://api.runpod.ai/v2/${RUNPOD_ENDPOINT_ID}/openai/v1`,
@@ -221,16 +112,6 @@ const OPENAI_WIRE_PROVIDERS: OpenAiWireProvider[] = [
   }] : []),
 ];
 
-// Self-hosted vLLM endpoints (Vast.ai / RunPod behind a Cloudflare Tunnel) are
-// operator/deploy-specific: the baseURL is a per-instance stable hostname, not a
-// fixed vendor URL, so they are injected via env rather than hardcoded here. Two
-// forms (both may be set; VLLM_ENDPOINTS entries come first):
-//   VLLM_ENDPOINTS  = JSON array [{id, baseURL, models, apiKeyEnv?}]   (multi-instance)
-//   VLLM_BASE_URL + VLLM_MODELS (+ optional VLLM_API_KEY)              (single instance)
-// Once appended, these behave as any other OpenAI-wire provider — modelClientMap,
-// the exhaustion failover walk, quota-gated advertisement all apply unchanged.
-// vLLM served-model ids come from the instance's MODEL / SERVED_MODEL_NAME; list
-// exactly those here so callers can pin them and the policy can select them.
 function loadSelfHostedVllmProviders(): OpenAiWireProvider[] {
   const out: OpenAiWireProvider[] = [];
   const splitModels = (s: string): string[] => s.split(",").map((m) => m.trim()).filter(Boolean);
@@ -273,43 +154,16 @@ for (const p of SELF_HOSTED_VLLM_PROVIDERS) {
 const SELF_HOSTED_VLLM_MODELS = [...new Set(SELF_HOSTED_VLLM_PROVIDERS.flatMap((p) => p.models))];
 
 const modelClientMap = new Map<string, OpenAI>();
-// Whether llm_completion was last advertised (null before the first sync), so each change is logged once.
 let completionAdvertised: boolean | null = null;
-// Which sync is the latest (advertisement-resume.ts): an older one that finishes its read last does nothing.
 const syncTurn = makeLatest();
 
 async function syncCompletionAdvertisement(): Promise<void> {
-  // Quota-gated advertisement (law: a resolver must not advertise a shape it
-  // cannot serve). When every keyed wire model AND the anthropic/openai lanes
-  // are in exhaustion cooldown, DROP the completion-serving shapes so discovery
-  // routes callers to a producer that still has quota (incl. a remote hub arm)
-  // instead of into a dead local arm. The observability/policy shapes stay
-  // advertised: llmQuotaState keeps exhaustion visible and llmModelPolicy stays
-  // writable regardless of quota.
-  //
-  // Per-MODEL cooldown means a paid 402 never hides the working :free siblings
-  // on the same baseURL — as long as ANY model (paid or :free) is uncooled,
-  // hasCompletionQuota() is true and completion stays advertised.
-  //
-  // Resume is condition-driven, not traffic-driven: a dropped shape receives no
-  // completion traffic, so nothing would arrive to clear a passively-expiring
-  // cooldown (the advertisement-shrink deadlock). markExhausted /
-  // markModelExhausted schedule a re-sync at cooldown expiry via
-  // scheduleAdvertisementResume(), and a recovering provider re-syncs on the
-  // success path (clearExhausted).
   const shapes = ["llmModelPolicy", "llmModelPolicy_write", "llmQuotaState", "llmSpendSummary"];
-  // Quota is a drawable arm that is willing (advertisement-resume.ts), read from the same policy and predicate the
-  // request path uses; a pinned provider keeps its own check; a policy that cannot be read falls back to the old one.
   const ticket = syncTurn.begin();
   const drawable = LLM_PINNED_PROVIDER ? hasCompletionQuota()
     : await loadPolicy().then((p) => completionQuota(p.arms.map((a) => a.model), isModelWilling)).catch(() => hasCompletionQuota());
-  // A newer sync started while this one read the policy: its state is the current one, so this one stops here.
   if (!syncTurn.isLatest(ticket)) return;
-  // With no drawable arm, the next re-sync is at the soonest cooldown still running, so a resume that fired while another
-  // lane still cooled is followed by another (advertisement-resume.ts).
   const resyncIn = nextResyncInMs(drawable, Date.now(), timedExpiries([...exhaustedUntil, ...modelExhaustedUntil], heldUntilServed));
-  // An arm unwilling for a reason no cooldown ends (a cold scale-to-zero arm, an arm with no client) schedules nothing,
-  // and a dropped shape receives no call to recover it: then advertise on the old, wider check rather than strand (qa).
   const quota = advertiseQuota(drawable, resyncIn !== null, () => hasCompletionQuota());
   if (quota) shapes.unshift("llm_completion", "llmCompletion");
   if (resyncIn !== null) scheduleAdvertisementResume(resyncIn);
@@ -324,11 +178,6 @@ async function syncCompletionAdvertisement(): Promise<void> {
 }
 
 async function llmQuotaStateHandler(_ctx: { body: unknown }): Promise<{ resolved: boolean; shape: string; body: unknown }> {
-  // Each entry also carries the provider's credit / free-cap standing (provider-standing.ts):
-  // additive fields, status enums, timestamps, counts and model ids only. The provider-level
-  // cooldown below is set only on the anthropic/openai primary path, so a wire provider whose
-  // every model 402s showed cooldown_until_ms null here and nothing else; the standing is what
-  // says it is out of credit, and which model is serving instead.
   const providers: Record<string, { present: boolean; cooldown_until_ms: number | null } & StandingEntry> = {};
   for (const p of OPENAI_WIRE_PROVIDERS) {
     const until = exhaustedUntil.get(p.baseURL) ?? null;
@@ -349,8 +198,6 @@ async function llmQuotaStateHandler(_ctx: { body: unknown }): Promise<{ resolved
 }
 let openrouterClient: OpenAI | null = null;
 for (const p of OPENAI_WIRE_PROVIDERS) {
-  // Self-hosted endpoints (defaultKey set) stay eligible even when their key env
-  // is absent — a keyless vLLM ignores the token but the SDK needs a non-empty one.
   const key = cleanEnv(process.env[p.apiKeyEnv]) ?? p.defaultKey ?? '';
   if (key === '' && !p.defaultKey) { // Skip only if no key and no defaultKey is provided
     console.warn(`[llm-resolver-vessel] Wired provider '${p.id}' SKIPPED at startup — ${p.apiKeyEnv} is empty, and no default key is configured; forfeiting ${p.models.length} model(s): ${p.models.join(', ')}`);
@@ -363,14 +210,8 @@ for (const p of OPENAI_WIRE_PROVIDERS) {
   if (p.id === "openrouter") openrouterClient = client;
   console.log(`[llm-resolver-vessel] OpenAI-wire provider '${p.id}': ${p.baseURL} (${p.models.length} models)`);
 }
-// Selection reads the same standing llmQuotaState serves (the eligibility gate, model-policy.ts).
 setProviderStanding(providerStanding);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Provider routing
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Maps retired model IDs to current equivalents so callers using old hardcoded ids still work.
 const RETIRED_MODEL_ALIASES: Record<string, string> = {
   "claude-sonnet-4-20250514": "claude-sonnet-5",
 };
@@ -387,7 +228,6 @@ function pickProvider(model: string, explicitProvider?: string): "anthropic" | "
   if (LLM_PROVIDER === "anthropic") return anthropic ? "anthropic" : null;
   if (LLM_PROVIDER === "openai") return openaiClient ? "openai" : null;
 
-  // auto: route by model name
   const lower = model.toLowerCase();
   if (lower.startsWith("claude") || lower.startsWith("anthropic/claude")) {
     return anthropic ? "anthropic" : (openaiClient ? "openai" : null);
@@ -397,15 +237,10 @@ function pickProvider(model: string, explicitProvider?: string): "anthropic" | "
       return openaiClient ? "openai" : null;
     }
   }
-  // Default: prefer Anthropic if available, else OpenAI
   if (anthropic) return "anthropic";
   if (openaiClient) return "openai";
   return null;
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Request types
-// ─────────────────────────────────────────────────────────────────────────────
 
 interface AnthropicToolDef {
   type?: string;
@@ -430,9 +265,6 @@ interface LlmCompletionRequest {
   caller?: string;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Anthropic resolution path (existing, preserved)
-// ─────────────────────────────────────────────────────────────────────────────
 async function anthropicCreditFallback(
   err: unknown, body: LlmCompletionRequest): Promise<Record<string, unknown> | null> {
   const message = err instanceof Error ? err.message : String(err);
@@ -443,9 +275,6 @@ async function anthropicCreditFallback(
   const isCreditDead = combined.includes("credit balance is too low") ||
     (status === 400 && errType === "invalid_request_error" && (combined.includes("billing") || combined.includes("credit")));
   if (!isCreditDead) return null;
-  // Filter by willingness, not merely by "a client exists": the credit-dead
-  // path fires exactly when the fleet is already degraded, which is the worst
-  // moment to fall back onto a lane that is cooling down or cold-started.
   const fallbackModel = (await selectArm("credit_dead_fallback", [...modelClientMap.keys()].filter(isModelWilling)))?.model;
   if (!fallbackModel) { markExhausted("anthropic", `credit balance too low, and no willing fallback: ${reasonText(reasonOf(err))}`, 30 * 60_000, true); return null; }
   const client = modelClientMap.get(fallbackModel);
@@ -470,8 +299,6 @@ async function anthropicCreditFallback(
     const completion = budgeted.response;
     const content = completion.choices?.[0]?.message?.content ?? "";
     if (isBlankText(completion.choices?.[0]?.message?.content)) {
-      // An empty from the wire model is that model's failure, not a rescue: it names the model
-      // that served it, and the resolver walks on (no fallback_from: anthropic is not credited).
       return emptyCompletionRefusal({
         provider: "openai-wire", model: fallbackModel, served_model: fallbackModel, requested_model: body.model ?? DEFAULT_MODEL,
         stop_reason: completion.choices?.[0]?.finish_reason ?? null, completion_tokens: completion.usage?.completion_tokens ?? 0,
@@ -495,13 +322,6 @@ async function anthropicCreditFallback(
     return null;
   }
 }
-
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Prompt caching (Anthropic path)
-//
-// Caching is a byte-prefix match; render order is tools → system → messages.
-// ─────────────────────────────────────────────────────────────────────────────
 
 const CACHE_EPHEMERAL = { type: "ephemeral" as const };
 
@@ -571,10 +391,6 @@ async function resolveWithAnthropicUnobserved(body: LlmCompletionRequest): Promi
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// OpenAI-compatible resolution path (OpenAI, Ollama, Groq, Together, vLLM, …)
-// ─────────────────────────────────────────────────────────────────────────────
-
 async function resolveWithOpenAIUnobserved(body: LlmCompletionRequest, client: OpenAI | null = openaiClient): Promise<Record<string, unknown>> {
   if (!client) {
     return { resolved: false, shape: "llmCompletion", error: "OPENAI_API_KEY not configured" };
@@ -629,9 +445,6 @@ async function resolveWithOpenAIUnobserved(body: LlmCompletionRequest, client: O
     }
 }
 
-// Every provider call goes through one of these two, so the provider standing that llmQuotaState
-// serves is fed at one place per wire instead of at each failover site. The model id recorded is
-// the one the caller asked for (the arm id), not the prefix-stripped id the wire path returns.
 function wireProviderIdOf(client: OpenAI | null): string {
   if (client === null || client === openaiClient) return "openai";
   const key = providerKeyOf(client);
@@ -652,8 +465,6 @@ async function resolveWithAnthropic(body: LlmCompletionRequest): Promise<Record<
   const r = await resolveWithAnthropicUnobserved(body);
   const model = body.model ?? DEFAULT_MODEL;
   if (r.fallback_from === "anthropic-credit" && typeof r.model === "string") {
-    // anthropicCreditFallback fires only on a credit-dead anthropic answer, and served the call
-    // on a wire model: anthropic is out of credit, the wire model served in its place.
     providerStanding.recordKind("anthropic", "credit", Date.now());
     const servedBy = providerStanding.providerOf(r.model);
     if (servedBy) providerStanding.recordServed(servedBy, r.model);
@@ -666,75 +477,27 @@ async function resolveWithAnthropic(body: LlmCompletionRequest): Promise<Record<
   return r;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Unified resolver handler
-// ─────────────────────────────────────────────────────────────────────────────
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Cross-request provider-exhaustion memory (auto-failover + auto-recovery).
-// A provider that fails with a billing/quota error is skipped for a cooldown
-// window instead of being retried on every request; after the window expires
-// it is tried again automatically, and a success clears the mark — so when a
-// key regains balance the substrate reverts to its preferred provider with no
-// operator action. Cooldown is bootstrap-tunable via LLM_EXHAUSTION_COOLDOWN_MS.
 const EXHAUSTION_COOLDOWN_MS =
   Number.parseInt(process.env.LLM_EXHAUSTION_COOLDOWN_MS ?? "", 10) > 0
     ? Number.parseInt(process.env.LLM_EXHAUSTION_COOLDOWN_MS ?? "", 10)
     : 10 * 60 * 1000;
-// Reachability failures (self-hosted spot instance down, gateway 5xx, DNS/TCP
-// error) get a much SHORTER cooldown than billing exhaustion: a flapping Vast/
-// RunPod endpoint should return to rotation in seconds once it's back, not sit
-// out the full 10-minute credit-outage window.
 const UNREACHABLE_COOLDOWN_MS =
   Number.parseInt(process.env.LLM_UNREACHABLE_COOLDOWN_MS ?? "", 10) > 0
     ? Number.parseInt(process.env.LLM_UNREACHABLE_COOLDOWN_MS ?? "", 10)
     : 30 * 1000;
-// Transient rate-limits (429 / RPM / provider "overloaded") are NOT credit
-// exhaustion: they clear in seconds. Under a thundering herd — a freshly-resumed
-// arm taking the whole fleet's pent-up demand at once — every provider 429s, and
-// giving those the 10-minute EXHAUSTION cooldown darkens the local arm for 10
-// minutes per stampede (the observed flapping: it re-advertised, was swamped,
-// re-exhausted its entire stack in ~4s, and went dark again). A short rate-limit
-// cooldown lets it rejoin rotation in under a minute so the demand spreads across
-// arms instead of collapsing onto the single funded hub producer.
 const RATE_LIMIT_COOLDOWN_MS =
   Number.parseInt(process.env.LLM_RATE_LIMIT_COOLDOWN_MS ?? "", 10) > 0
     ? Number.parseInt(process.env.LLM_RATE_LIMIT_COOLDOWN_MS ?? "", 10)
     : 45 * 1000;
-// Permanent-class model errors (paid-only / unavailable / unknown model id) ESCALATE
-// per model: the Nth consecutive one cools that model for the exhaustion window
-// times DOUBLING^(N-1), capped at CAP. A model that will never serve us stops being
-// re-drawn every ten minutes; a success on it resets the streak. Named defaults,
-// not env knobs — the follow-on is carrying model availability as a shaped impulse.
 const PERMANENT_COOLDOWN_DOUBLING = 2;
 const PERMANENT_COOLDOWN_CAP_MS = 24 * 60 * 60 * 1000;
 const exhaustedUntil = new Map<string, number>();
-// A LANE HELD UNTIL SERVED. A provider-level refusal (billing, an unreachable host, a refused credential: the class
-// the arm is not graded on) is not ended by time. Re-advertised at its cooldown's expiry, the next call was refused
-// the same way, the lane cooled and was dropped again, and each re-advertise had discovery record the shape served
-// again, releasing held walk moves into the same refusal (live: about 55 cycles an hour through a credit outage). So
-// such a lane (a provider key or a model id) stays cooling after its window too, its expiry is left out of the re-sync
-// timer, and it returns only when one probe call to it at that expiry is served (a recovery is a served answer, not a
-// clock). A probe refused again holds it for another window, with nothing advertised. A rate limit ends by time and
-// keeps the timer.
 const heldUntilServed = new Set<string>();
-// Of the refusals that cool a lane (isFailoverError), the ones that hold it until served: all but a rate limit.
 const holdsUntilServed = (e: unknown): boolean => !isRateLimitError(e);
 const providerKeyOf = (client: OpenAI): string => String((client as { baseURL?: unknown }).baseURL ?? "openai-wire");
 const inCooldown = (key: string): boolean => heldUntilServed.has(key) || (exhaustedUntil.get(key) ?? 0) > Date.now();
-// why: what the provider answered (reasonText of the failed result), or why the lane is cooled without one. Required, so a
-// mark that does not say why does not compile.
 const markExhausted = (key: string, why: string, ms: number = EXHAUSTION_COOLDOWN_MS, held = false): void => {
-  // MONOTONIC COOLDOWN. Never shorten a window already in force. A credit-dead
-  // provider is deliberately cooled for 30 minutes by anthropicCreditFallback,
-  // but the generic cooldownMsFor() call in the resolve path then re-marked the
-  // same key with the 10-minute default and CLOBBERED it — so a permanently dead
-  // lane was retried three times more often than intended, and every retry
-  // re-flipped the llm_completion advertisement through discovery. Only extend.
   const until = Date.now() + ms;
-  // Held before the monotonic return: a held lane gets no traffic, so a mark that leaves a longer window in force must
-  // still hold it and leave a probe pending, or nothing would ever end the hold.
-  // (a probe due before a longer window in force ends moves itself to that window's end: probeHeldLane)
   if (held) { heldUntilServed.add(key); scheduleProbe(key, ms); }
   if ((exhaustedUntil.get(key) ?? 0) >= until) return;
   exhaustedUntil.set(key, until);
@@ -749,10 +512,6 @@ const clearExhausted = (key: string): void => {
     void syncCompletionAdvertisement();
   }
 };
-// HARD exhaustion — a genuinely dead lane (no credit, quota gone, daily cap hit).
-// These deserve the full EXHAUSTION cooldown: retrying sooner just re-fails. This
-// is the credit/quota subset of isExhaustedProviderError, WITHOUT the transient
-// per-request rate-limits (which the same fn also matches so failover still fires).
 const isHardExhaustedError = (e: unknown): boolean => {
   const m = String(e ?? "").toLowerCase();
   return (
@@ -767,7 +526,6 @@ const isHardExhaustedError = (e: unknown): boolean => {
     m.includes("free-models-per-day")
   );
 };
-// Transient rate-limit — recovers in seconds. Distinct from a daily/credit cap.
 const isRateLimitError = (e: unknown): boolean => {
   if (isHardExhaustedError(e)) return false;
   const m = String(e ?? "").toLowerCase();
@@ -781,13 +539,6 @@ const isRateLimitError = (e: unknown): boolean => {
     /(?:^|[^0-9])529(?:[^0-9]|$)/.test(m)
   );
 };
-// Grade the cooldown by cause: hard exhaustion → full window; transient
-// rate-limit → short; reachability blip → shortest. A cause that matches none of
-// these (unexpected error) defaults conservative (full window).
-// A bad credential does not heal on its own, but an operator may rotate it at
-// any moment — so the lane must rejoin rotation by itself rather than being
-// condemned for the process lifetime. Long enough that 566 futile calls a day
-// become ~4, short enough that a rotation takes effect without a restart.
 const UNAUTHENTICATED_COOLDOWN_MS =
   parseInt(process.env.LLM_UNAUTHENTICATED_COOLDOWN_MS ?? "900000", 10);
 
@@ -795,25 +546,14 @@ const cooldownMsFor = (e: unknown): number => {
   if (isHardExhaustedError(e)) return EXHAUSTION_COOLDOWN_MS;
   if (isRateLimitError(e)) return RATE_LIMIT_COOLDOWN_MS;
   if (isUnreachableProviderError(e)) return UNREACHABLE_COOLDOWN_MS;
-  // Checked AFTER the others: a 402/429 carrying the word "unauthorized" is a
-  // billing problem, and its cooldown should be the billing one.
   if (isUnauthenticatedProviderError(e)) return UNAUTHENTICATED_COOLDOWN_MS;
   return EXHAUSTION_COOLDOWN_MS;
 };
 
-// Model-granular exhaustion. Provider-level cooldowns condemn every model on a
-// baseURL when one 402s — which hid the working :free openrouter models behind
-// a paid-model 402 (2026-07-18 completion-plane outage). Cool down the failing
-// MODEL; siblings on the same client stay eligible.
 const modelExhaustedUntil = new Map<string, number>();
 const inModelCooldown = (m: string): boolean => heldUntilServed.has(m) || (modelExhaustedUntil.get(m) ?? 0) > Date.now();
-// Consecutive permanent-class errors per model, beside the window they size. Only a
-// permanent-class error increments it; any other failure leaves it alone (a 429
-// says nothing about whether the slug became servable); only a success resets it.
 const modelPermanentStreak = new Map<string, number>();
 const modelCooldownMsFor = (model: string, e: unknown): number => {
-  // Billing and transient rate-limit causes keep today's windows exactly, and are
-  // checked first so a 402/429 that also says "paid" or "unavailable" is sized as such.
   if (isHardExhaustedError(e) || isRateLimitError(e) || !isPermanentModelError(e)) return cooldownMsFor(e);
   const streak = (modelPermanentStreak.get(model) ?? 0) + 1;
   modelPermanentStreak.set(model, streak);
@@ -826,13 +566,6 @@ const clearModelEscalation = (model: string): void => {
   modelPermanentStreak.delete(model);
 };
 
-// Warm state of the scale-to-zero lane. RunPod reports worker counts on /health
-// WITHOUT dispatching a job, so polling never wakes — or bills — the endpoint.
-// Polled in the background rather than probed on demand: willingness is checked
-// on the resolve path, which must not take a network round trip, and a stale
-// reading is harmless in both directions (a missed warm window costs one polling
-// interval of eligibility; a missed cold transition costs one request that the
-// endpoint queues anyway).
 const RUNPOD_MODEL_SET: ReadonlySet<string> = new Set(RUNPOD_MODELS);
 const RUNPOD_HEALTH_URL = RUNPOD_ENDPOINT_ID ? `https://api.runpod.ai/v2/${RUNPOD_ENDPOINT_ID}/health` : null;
 const RUNPOD_POLL_MS = 30_000;
@@ -847,8 +580,6 @@ async function refreshRunpodWarm(): Promise<void> {
       headers: key ? { Authorization: `Bearer ${key}` } : {},
       signal: AbortSignal.timeout(5_000),
     });
-    // A non-2xx (401, 5xx, rate limit) yields no reading — isWarmFromHealth is
-    // fed only a body we actually parsed, and anything else falls to the catch.
     if (!res.ok) throw new Error(`health ${res.status}`);
     runpodWarm = isWarmFromHealth(await res.json());
   } catch {
@@ -856,13 +587,10 @@ async function refreshRunpodWarm(): Promise<void> {
   }
   if (was !== runpodWarm) {
     console.log(`[llm-resolver-vessel] runpod-serverless is now ${runpodWarm ? "WARM — arm eligible" : "COLD — arm gated"}`);
-    // Warmth changes what can be drawn without any cooldown to end, so the advertisement is re-synced here (qa).
     void syncCompletionAdvertisement();
   }
 }
 
-/** A scale-to-zero model with no worker up is not routable now, whatever its
- * quota says. Kept separate from cooldown state: this is capacity, not billing. */
 function isRunpodCold(model: string): boolean {
   return isScaleToZeroCold(model, RUNPOD_MODEL_SET, runpodWarm);
 }
@@ -873,31 +601,13 @@ if (RUNPOD_HEALTH_URL) {
   (t as unknown as { unref?: () => void }).unref?.();
 }
 
-// Willing = this resolver can route the model right now AND neither the model
-// nor its provider is in exhaustion cooldown. Derived from actual routing
-// capability (mirrors llmCompletionHandler's branches), never a hardcoded list,
-// so every reachable policy arm is selectable and advertised-willing == routable.
-// Models OpenRouter actually serves for us, as declared in the provider registry.
-//
-// This replaces a `model.includes("/")` heuristic that treated ANY slash-bearing
-// id as an openrouter model. Slashes are just how most vendors namespace: chutes
-// arms (`moonshotai/…`, `zai-org/…`) and runpod arms (`Qwen/…`) all matched, so a
-// policy arm whose provider had no key — or had been removed entirely — still
-// reported WILLING, got selected, failed, and burned a failover hop into the one
-// model that did work. Measured: 6 unpinned probes selected 6 different arms and
-// 5 of them were served by the same fallback. A selector that picks broadly and
-// executes narrowly is not diversity; it is one model wearing five hats.
 const OPENROUTER_MODEL_SET: ReadonlySet<string> = new Set(
   OPENAI_WIRE_PROVIDERS.find((p) => p.id === "openrouter")?.models ?? [],
 );
 
-// A model the owner's policy denies (denied_models, model-policy.ts) is never drawn, walked to or called.
 const isDenied = (model: string): boolean => deniedBy(lastPolicy(), model);
 
 function isModelWilling(model: string): boolean {
-  // Gating here (rather than at the policy) covers every consumer of
-  // willingness at once — arm selection, the exhaustion failover walk and
-  // quota-gated advertisement — so a cold lane cannot be reached down any path.
   if (isDenied(model)) return false;
   if (isRunpodCold(model)) return false;
   const client = modelClientMap.get(model);
@@ -911,13 +621,6 @@ function isModelWilling(model: string): boolean {
   return false;
 }
 
-// Quota gate for advertisement: any uncooled keyed wire model, or the
-// anthropic/openai lanes still outside cooldown, means completion is servable.
-// Mirrors the availableModels expression used for policy arm selection
-// (llmCompletionWithPolicyHandler) so the advertised set and the routable set
-// never disagree — and it is model-granular, so :free siblings keep the shape
-// advertised even when a paid model on the same baseURL is cooling.
-// When LLM_PINNED_PROVIDER is set, check only that provider's quota.
 const hasCompletionQuota = (): boolean => {
   if (LLM_PINNED_PROVIDER) {
     if (LLM_PINNED_PROVIDER === "anthropic") return anthropic !== null && !inCooldown("anthropic");
@@ -932,12 +635,6 @@ const hasCompletionQuota = (): boolean => {
   );
 };
 
-// Condition-driven resume of a de-advertised completion plane. A dropped shape
-// receives no traffic, so nothing would ever clear a passively-expiring model
-// cooldown — re-run the advertisement sync once the exhaustion window lapses.
-// One pending timer at a time; unref so it never holds the process open.
-// Keep the soonest pending resume: a short reachability cooldown must not be shadowed by an earlier-scheduled long
-// exhaustion window (else a recovered spot endpoint stays de-advertised for the full 10 minutes).
 const scheduleAdvertisementResume = makeResumeScheduler({
   now: () => Date.now(),
   setTimer: (fn, ms) => {
@@ -949,10 +646,7 @@ const scheduleAdvertisementResume = makeResumeScheduler({
   sync: () => void syncCompletionAdvertisement(),
 });
 const markModelExhausted = (m: string, why: string, ms: number = EXHAUSTION_COOLDOWN_MS, held = false): void => {
-  // A mark while the model still cools leaves its expiry as it is (model-cooldown.ts): no slide, no repeat log.
   const { until, changed } = markedUntil(modelExhaustedUntil.get(m), Date.now(), ms);
-  // (a model's running window is never lengthened, so its pending probe always fires at the window's end: a mark that
-  // changes nothing leaves a held model with its probe still pending)
   if (!changed) return;
   modelExhaustedUntil.set(m, until);
   console.warn(`[llm-resolver-vessel] model '${m}' marked exhausted — cooling down ${Math.round(ms / 1000)}s${held ? ", then held until a probe is served" : ""} — ${why}`);
@@ -962,13 +656,6 @@ const markModelExhausted = (m: string, why: string, ms: number = EXHAUSTION_COOL
   else scheduleAdvertisementResume(ms);
 };
 
-// The probe of a held lane, at its window's expiry: one short call to that lane alone (no fallback walk). Served by
-// the lane, the hold and the cooldown end and the advertisement is synced, so a re-advertise follows an answer, never
-// a clock. Refused by a rate limit, the lane is cooled for it and returns by its timer, as any rate-limited lane does.
-// Refused otherwise, or answered only by a fallback in its place, nothing says the lane recovered: it is held for
-// another window. One pending probe per lane; a held mark always leaves one pending (at its lane's window end).
-// max_tokens is the smallest some providers accept (a smaller one is
-// refused as a bad request, which would read as no recovery).
 const PROBE_BODY = { type: "llm_completion", prompt: "Reply with OK.", max_tokens: 256 } as const;
 const probeTimers = new Map<string, unknown>();
 const scheduleProbe = (key: string, ms: number): void => {
@@ -980,7 +667,6 @@ const scheduleProbe = (key: string, ms: number): void => {
 async function probeHeldLane(key: string): Promise<void> {
   if (!heldUntilServed.has(key)) return;
   const isProvider = key === "anthropic" || key === "openai";
-  // A window a later mark lengthened while this probe was pending still runs: probe at its end instead.
   const until = (isProvider ? exhaustedUntil : modelExhaustedUntil).get(key) ?? 0;
   if (until > Date.now()) { scheduleProbe(key, until - Date.now()); return; }
   const client = isProvider ? null : modelClientMap.get(key) ?? openrouterClient;
@@ -988,7 +674,6 @@ async function probeHeldLane(key: string): Promise<void> {
   const r = key === "anthropic" ? await resolveWithAnthropic({ ...PROBE_BODY })
     : key === "openai" ? await resolveWithOpenAI({ ...PROBE_BODY })
     : await resolveWithOpenAI({ ...PROBE_BODY, model: key }, client);
-  // served by this lane: an answer a fallback gave in its place is not this lane's recovery
   if (r.resolved === true && r.fallback_from === undefined) {
     console.warn(`[llm-resolver-vessel] probe of held lane '${key}' served — releasing it`);
     heldUntilServed.delete(key);
@@ -997,21 +682,12 @@ async function probeHeldLane(key: string): Promise<void> {
     return;
   }
   console.warn(`[llm-resolver-vessel] probe of held lane '${key}' ${r.resolved === true ? "answered only by a fallback" : "refused"}`);
-  // (a fallback's answer carries no error: held, as nothing says this lane recovered)
   const held = holdsUntilServed(r.error);
   if (!held) heldUntilServed.delete(key);
   if (isProvider) markExhausted(key, reasonText(r.provider_reason), cooldownMsFor(r.error), held);
   else markModelExhausted(key, reasonText(r.provider_reason), modelCooldownMsFor(key, r.error), held);
 }
 
-// Shared billing-exhaustion fallback: walk every keyed wire model not in its
-// own cooldown, in the shaped llmModelPolicy.fallback_order, then registry
-// order (paid tiers first, :free last resort) for the rest.
-//
-// It is also the walk past an EMPTY COMPLETION (empty-completion.ts). `empties` is the dispatch's
-// list of arms that answered empty: they are skipped, a fallback that answers empty joins it (and is
-// not cooled: an empty is the model's quality failure, not its provider's), and a rescue carries it
-// as `empty_arms`, so the learner can charge the arms that answered empty and nothing else.
 const walkFallbackModels = async (
   body: LlmCompletionRequest,
   fromModel: string,
@@ -1037,11 +713,8 @@ const walkFallbackModels = async (
   for (const fbModel of order) {
     const client = modelClientMap.get(fbModel);
     if (!client || tried.has(fbModel) || inModelCooldown(fbModel) || isDenied(fbModel)) continue;
-    // Cost-banded fallback: never silently escalate routine <=$0.80/Mtok calls to $2-$4/Mtok models.
     const activePolicy = typeof lastPolicy === "function" ? lastPolicy() : null;
     if (typeof withinCostBand === "function" && !withinCostBand(body.model ?? fromModel, fbModel, activePolicy)) continue;
-    // A provider held out by its standing (free cap, or N 402s, in the shaped window) is not
-    // re-tried on every cooldown expiry: at most one probe per window (provider-standing.ts).
     if (!providerStanding.admit(fbModel, Date.now(), gate)) continue;
     tried.add(fbModel);
     console.warn(`[llm-resolver-vessel] ${currentReason} for '${fromModel}' — falling back to '${fbModel}'`);
@@ -1049,8 +722,6 @@ const walkFallbackModels = async (
     if (fb.resolved === true) {
       clearExhausted(providerKeyOf(client));
       providerStanding.recordFallback(fromModel, fbModel);
-      // served_model is the arm id (fb.model is the wire id, "openai/" stripped): the response
-      // says which model served, and the policy grade credits it instead of fromModel.
       return withEmptyArms({ ...fb, fallback_from: fromModel, served_model: fbModel }, empties);
     }
     if (isEmptyCompletion(fb)) {
@@ -1072,10 +743,7 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
   if (invalid) return invalid;
 
   const model = body.model ?? DEFAULT_MODEL;
-  // The arms that answered empty in this dispatch (empty-completion.ts): an empty is walked past
-  // like a provider failure, but nothing is cooled for it.
   const empties: string[] = [];
-  // A model the owner's policy denies is never called: a permitted fallback answers, else the call is unserved.
   if (isDenied(model)) {
     const walked = await walkFallbackModels(body, model, empties);
     return walked ?? { resolved: false, shape: "llmCompletion", unserved: "llm_completion", requested_model: model,
@@ -1085,7 +753,6 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
   if (wireClient) {
     if (inModelCooldown(model)) {
       const walked = await walkFallbackModels(body, model, empties);
-      // A cooled model is never called (model-cooldown.ts): with no fallback serving, it is unserved now.
       return walked ?? coolingRefusal(model, modelExhaustedUntil.get(model) ?? Date.now());
     }
     const r = await resolveWithOpenAI(body, wireClient);
@@ -1099,7 +766,6 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
     const walked = await walkFallbackModels(body, model, empties);
     return walked ?? withEmptyArms(r, empties);
   }
-  // Any vendor/model id not explicitly mapped routes through OpenRouter when keyed.
   if (openrouterClient && model.includes("/") && !model.toLowerCase().startsWith("anthropic/")) {
     if (inModelCooldown(model)) {
       const walked = await walkFallbackModels(body, model, empties);
@@ -1130,10 +796,6 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
     };
   }
 
-  // Billing/quota-exhaustion fallback (credit-outage law: use ALL keyed
-  // providers; a dead primary must not take the whole substrate's LLM plane
-  // down with it). Providers in exhaustion cooldown are skipped up front and
-  // retried automatically after the window — auto-failover, auto-recovery.
   const primaryKey = provider;
   const primaryCoolingDown = inCooldown(primaryKey);
   let result: Record<string, unknown>;
@@ -1147,7 +809,6 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
       markExhausted(primaryKey, reasonText(result.provider_reason), cooldownMsFor(result.error), holdsUntilServed(result.error));
     }
   }
-  // An empty from the primary is walked past too, without cooling the primary.
   if (isEmptyCompletion(result)) empties.push(...emptyArmsOf(result));
   if (result.resolved !== true && (primaryCoolingDown || isFailoverError(result.error) || isEmptyCompletion(result))) {
     const primaryReason = isEmptyCompletion(result)
@@ -1155,8 +816,6 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
       : undefined;
     const walked = await walkFallbackModels(body, model, empties, primaryReason);
     if (walked) return walked;
-    // Last resort: every fallback lane is dead or cooling down — try the
-    // primary anyway even mid-cooldown (its balance may have just returned).
     if (primaryCoolingDown) {
       const retry = provider === "anthropic" ? await resolveWithAnthropic(body) : await resolveWithOpenAI(body);
       if (retry.resolved === true) {
@@ -1170,23 +829,11 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
   return withEmptyArms(result, empties);
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VesselDaemon
-// ─────────────────────────────────────────────────────────────────────────────
-
-// An arm that answered empty is charged one ok:false: an empty is the model's own (quality) failure.
 const chargeEmptyCompletion = (model: string, taskType: string | undefined): Promise<void> =>
   recordArmOutcome(model, false, taskType);
 
-// Policy-selected completion: when the caller does not pin a model (absent or
-// "auto"), select one by cost/reach/uncertainty (Thompson over the shaped
-// llmModelPolicy) and record the choice + technical outcome. Pinned calls pass
-// through ungraded (causal discipline).
 const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
   const body = ctx.body as LlmCompletionRequest;
-  // CALLER FAULT ABSTAINS: a malformed request is known before any provider
-  // call, so no arm is drawn and none is graded; the fault is recorded against
-  // the calling step and the refusal is returned before selection.
   const malformed = validateCompletionRequest(body);
   if (malformed) {
     recordMalformedRequest(body);
@@ -1195,12 +842,6 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
 
   const pinned = typeof body.model === "string" && body.model.length > 0 && body.model !== "auto";
   if (pinned) {
-    // A model pin is a PREFERENCE, not a mandate. Model/tier is learned shaped selection
-    // reading live quota — a hardcoded model must never STRAND the plane on a credit-dry
-    // provider when another arm has quota. Honor the pin only when its arm is actually
-    // servable; otherwise fall through to policy-selection over the arms that DO have quota
-    // (and, when none do locally, to the de-advertise path so discovery routes to a peer
-    // that can serve). This neutralises every hardcoded caller pin at the choke point.
     const pm = body.model as string;
     const wireClient = modelClientMap.get(pm);
     const wireLive = wireClient !== undefined && !inModelCooldown(pm) && !inCooldown(providerKeyOf(wireClient)) && !isDenied(pm) && !isRunpodCold(pm);
@@ -1209,8 +850,6 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
     if (wireLive || provLive) return llmCompletionHandler(ctx);
     // pinned arm is dry → drop the pin and select a live arm by policy below.
   }
-  // Willing set = every policy arm this resolver can route RIGHT NOW (law 1: the
-  // selectable pool is derived+filtered, not a frozen subset). loadPolicy is cached.
   const policyForWilling = await loadPolicy();
   const pinnedModel = pinned ? (body.model as string) : undefined;
   const availableModels = policyForWilling.arms
@@ -1218,67 +857,18 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
     .filter((m) => isModelWilling(m) && (pinnedModel === undefined || withinCostBand(pinnedModel, m, policyForWilling)));
   const sel = await selectArm(body.task_type, availableModels);
   if (!sel) {
-    // Economy pins must not fall through to decideLastResort or cool healthy frontier lanes when only <=$0.80/Mtok arms are dry;
-    // delegate to llmCompletionHandler so in-band routable fallbacks or honest refusal are returned cleanly.
     if (pinnedModel !== undefined && costPerMtok(pinnedModel, policyForWilling) <= ECONOMY_BAND_MAX) {
       return llmCompletionHandler(ctx);
     }
-    // NOTHING was selectable. The handler below would then fall through to
-    // `body.model ?? DEFAULT_MODEL` and dial the default BLINDLY — which is
-    // exactly how a credit-dead default kept being called in a tight loop
-    // (`credit balance is too low ... cooling down 1800s`, hundreds of times)
-    // while a perfectly warm arm sat unused because nothing had routed to it.
-    //
-    // A default is a LAST RESORT, not a route: it may only be dialled after the
-    // same willingness check every other arm must pass. `isModelWilling` mirrors
-    // all three routing branches (wire client, anthropic, openrouter), so this
-    // cannot wrongly refuse a default that IS servable — the failure it prevents
-    // is dialling one that demonstrably is not.
     const choice = decideLastResort({
       pinnedModel: typeof body.model === "string" ? body.model : undefined,
       defaultModel: DEFAULT_MODEL,
       armsChecked: availableModels.length,
       isWilling: isModelWilling,
-      // Routable != policy arm. A provider's models can be routable without ever
-      // having been seeded as arms, so "no willing ARM" must not be read as
-      // "nothing can serve" — that refused while gemini-2.5-flash answered fine.
       routableModels: [...modelClientMap.keys()],
     });
     if ("refuse" in choice) {
       console.warn(`[llm-resolver-vessel] ${choice.refuse}`);
-      // A REFUSAL IS A CONCLUSION, AND IT MUST REACH THE ADVERTISEMENT GATE.
-      //
-      // decideLastResort is a pure decision function: when it refuses it has just
-      // established, against the same willingness predicate the router uses, that
-      // NOTHING here can serve a completion. That conclusion used to die in a log
-      // line. Nothing was marked exhausted, so hasCompletionQuota() never changed,
-      // so llm_completion stayed advertised by a resolver that had just said it
-      // could not serve it — violating the law stated in this repo and in
-      // development-vessel/src/index.ts:52: A RESOLVER MUST NOT ADVERTISE A SHAPE
-      // IT CANNOT SERVE.
-      //
-      // MEASURED ON A SPOKE, 2026-08-18. Local arms: ANTHROPIC_API_KEY set but
-      // 401-invalid, OPENROUTER_API_KEY valid but 402 (no credits). The openrouter
-      // MODELS cooled correctly, so clause 1 of hasCompletionQuota() went false —
-      // but clause 2 is `anthropic !== null && !inCooldown("anthropic")`, and the
-      // anthropic client is non-null whenever the KEY IS SET, validity unchecked.
-      // A 401 is neither a quota error nor a reachability error, and the lane is
-      // only cooled on the resolve path (line ~1134) which a refusal never reaches.
-      // So the gate stayed permanently open on a lane that could never answer.
-      //
-      // The cost was not local. Both hub-egress fallbacks in development-vessel
-      // (patch-with-tools.ts, llm-completion-dispatch.ts) are gated on "no llm arm
-      // is discoverable locally", and their comments name the assumption they rest
-      // on: "the local resolver de-advertises llm_completion on quota/credit
-      // exhaustion". That assumption was false, so the fallbacks never engaged and
-      // every spoke caller was routed into the dead local arm while a funded arm
-      // sat on the hub. feature_compose failed with exactly this, which is how the
-      // substrate was unable to author its own repair.
-      //
-      // Cooling the LANES (not the models) is the honest marker: the refusal is a
-      // statement about lanes, and markExhausted is monotonic, re-syncs the
-      // advertisement, and schedules its own resume — so recovery stays
-      // condition-driven and a returning key re-advertises without traffic.
       markExhausted("anthropic", `refused by the dispatch's choice: ${choice.refuse}`);
       markExhausted("openai", `refused by the dispatch's choice: ${choice.refuse}`);
       return { resolved: false, shape: "llmCompletion", error: choice.refuse };
@@ -1288,60 +878,20 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
   const result = await llmCompletionHandler({ ...ctx, body: { ...body, model: sel.model } } as never);
   try {
     (result as Record<string, unknown>).model_selection = sel.meta;
-    // The gate's decisions and a rescue's served model, in the journal (provider-standing.ts).
     const gateLine = gateLogLine(providerStanding.providerOf(sel.model), sel.model, sel.meta, result as Record<string, unknown>);
     if (gateLine) console.log(gateLine);
-    // HONESTY (2026-07-31): drafting task-types grade on resolved===true = "the LLM answered",
-    // which measures RESPONSIVENESS, not edit CAPABILITY — it false-inflates fast-but-weak arms
-    // (haiku patch_with_tools 4020/36) and starves capable ones, so "auto" converges on a weak
-    // drafter. Skip the dishonest grade for drafting tasks; true drafting capability must be
-    // graded by the edit OUTCOME (reach/verified), which is wired separately (needs credit-
-    // assignment: select-once-per-draft + outcome callback). Non-drafting tasks keep the grade.
     const DRAFTING_TASK_TYPES = new Set(["feature_compose", "patch_with_tools"]);
-    // A PROVIDER FAILURE IS NOT A QUALITY SIGNAL.
-    //
-    // The outcome recorded here is `resolved === true`, so a call the provider
-    // REFUSED — billing rejection, unreachable host — lands as `ok:false` and
-    // increments the arm's beta exactly like a model that answered badly. The arm
-    // is then penalised for its provider's account state.
-    //
-    // Measured 2026-08-11, after a credit outage on the paid provider:
-    //
-    //   claude-sonnet-5     alpha 1     beta 10.24
-    //   claude-haiku-4-5    alpha 1.90  beta 40.05
-    //   selected: nvidia/nemotron-3-nano-30b-a3b:free
-    //
-    // Selection had abandoned every capable arm, so drafting, symbol proposal and
-    // reach judging fleet-wide ran on a tiny free model — and the outage taught it,
-    // not the models. This is the mechanism behind a long run of "bad drafting".
-    //
-    // The vessel ALREADY classifies this error class: `isFailoverError` gates the
-    // cooldown and the failover chain above. It simply was never consulted on the
-    // LEARNING path, so a concept the code already owned did not reach the one
-    // place that permanently records a judgement. Consulted here, where the error
-    // is already in hand — no plumbing, no new predicate.
-    //
-    // Note this does NOT rescue the arm's reputation: it declines to record
-    // anything, so the posterior is untouched rather than credited. An arm that is
-    // genuinely bad still earns its beta from calls that actually ran.
     const armFailed = (result as { resolved?: boolean }).resolved !== true;
     const providerLevelFailure = armFailed && isFailoverError((result as { error?: unknown }).error);
-    // A dispatch-budget refusal says the DISPATCH spent its allowance, not that the model answered badly.
     const budgetRefusal = (result as { dispatch_budget_exhausted?: unknown }).dispatch_budget_exhausted === true;
-    // CREDIT THE ARM THAT SERVED. A fallback rescue returns resolved:true for a call sel.model
-    // failed; grading sel.model on it gave the failed arm alpha (servedArmOf, model-policy.ts).
     const servedModel = servedArmOf(sel.model, result as Record<string, unknown>);
-    // AN EMPTY ANSWER IS NOT A SUCCESS. The grade is "answered": resolved AND non-blank text
-    // (empty-completion.ts), so a blank answer from any path cannot earn alpha.
     const answered = completionAnswered(result as Record<string, unknown>);
     let gradedModel: string | null = null;
     if (!DRAFTING_TASK_TYPES.has(body.task_type ?? "") && !providerLevelFailure && !budgetRefusal && servedModel !== null) {
       gradedModel = servedModel;
       if (servedModel === sel.model) {
-        // The drawn arm answered: grade it on its own answer.
         await recordArmOutcome(sel.model, answered, body.task_type);
       } else {
-        // A fallback answered in its place: credit the server; the drawn arm is left unchanged.
         await recordArmOutcome(servedModel, answered, body.task_type);
       }
     } else if (providerLevelFailure) {
@@ -1351,9 +901,6 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
     } else if (servedModel === null) {
       console.log(`[llm-resolver-vessel] NOT grading ${sel.model} — a fallback served it and did not name the model`);
     }
-    // Every OTHER arm that answered empty in this dispatch (a drawn arm a fallback then rescued, a
-    // fallback the walk moved past) is charged one ok:false: the empty is that model's own output.
-    // An exhausted or probed drawn arm that never answered is not among them, so it stays ungraded.
     if (!DRAFTING_TASK_TYPES.has(body.task_type ?? "")) {
       for (const m of emptyArmsToCharge(result as Record<string, unknown>, gradedModel)) await chargeEmptyCompletion(m, body.task_type);
     }
@@ -1371,12 +918,6 @@ const runtime = new ExecutionRuntime({
 
 const executor = new ActivityExecutor(runtime);
 
-// SPEND ACCOUNTING. Every completion reports usage.cost_usd: the provider-reported cost
-// when the provider sends one, else (input+output tokens)/1e6 x the serving arm's
-// cost_per_mtok. It is metered here, at the resolver-map edge, so every return path of the
-// policy handler (pinned, last-resort, selected, fallback walks) is counted exactly once.
-// Spend is aggregated IN MEMORY over a fixed window with no per-call I/O; the totals are
-// read through the llmSpendSummary shape and logged once per window roll.
 const SPEND_WINDOW_MS = 3600_000;
 interface SpendTotals { calls: number; input_tokens: number; output_tokens: number; cost_usd: number }
 interface SpendKeyTotals extends SpendTotals { model: string; provider: string; task_type: string; caller: string }
@@ -1391,7 +932,6 @@ function rollSpendWindow(nowMs: number): void {
   if (nowMs - spendWindowStartMs < SPEND_WINDOW_MS) return;
   const w = spendCurrent;
   console.log(`[llm-spend] window ${w.window_start} calls=${w.calls} tokens_in=${w.input_tokens} tokens_out=${w.output_tokens} cost_usd=${w.cost_usd.toFixed(6)}`);
-  // Every call's outcome by producer (call-outcome.ts), so a window shows what answered, not only what was spent.
   console.log(`[llm-outcomes] window ${w.window_start} ${Object.entries(w.outcomes ?? {}).map(([k, n]) => `${k}=${n}`).join(" ") || "none"}`);
   spendPrevious = w;
   spendWindowStartMs = nowMs - ((nowMs - spendWindowStartMs) % SPEND_WINDOW_MS);
@@ -1406,23 +946,10 @@ function addSpend(w: SpendWindow, k: { model: string; provider: string; task_typ
   }
 }
 
-// PROMPT-SIZE CEILING. A completion carrying a ~800k-token prompt is refused BEFORE any provider
-// (or fallback walk) sees it: measured, five fallback calls of ~800k input tokens each were most
-// of an hour's spend. It is checked once here, at the resolver-map edge, and again before every
-// provider call inside the tool loops, whose re-sent message list grows with each tool result.
-// The ceiling is the optional max_input_tokens field of the shaped llmModelPolicy, read at use
-// time (default when absent; values under 1000 are ignored so the refusal text never carries a
-// 3-digit number that the provider-error classifiers read as an HTTP status). Input tokens are
-// estimated as characters / 4 (base64 image payloads excluded). A refusal is an ordinary failed
-// llmCompletion, so callers handle it as a failure, and it never falls back to another model.
 const DEFAULT_MAX_INPUT_TOKENS = 200_000;
 
-// PER-DISPATCH BUDGET (see dispatch-budget.ts). The per-turn ceiling above bounds one provider
-// call; this bounds the input tokens one dispatch sends across every turn of every call, read
-// from llmModelPolicy.max_input_tokens_per_dispatch. Charged at each provider call site.
 const dispatchLedger = new DispatchLedger();
 
-// Anthropic reports cached prompt tokens separately from input_tokens; all of them were sent.
 function anthropicInputTokens(r: { usage: unknown }): number {
   const u = (r.usage ?? {}) as { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };
   return (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
@@ -1462,8 +989,6 @@ const llmCompletionMeteredHandler: ResolverHandler = async (ctx) => {
     const entryModel = typeof ceilingBody.model === "string" && ceilingBody.model.length > 0 ? ceilingBody.model : "auto";
     return promptCeilingRefusal(ceilingBody, entryModel, entryEstimate, entryCeiling);
   }
-  // Per-dispatch budget at entry: a dispatch that has already spent its allowance is refused here,
-  // before model selection. Requests without an id are counted by caller (they are not budgeted).
   const entryKey = dispatchKeyOf(ceilingBody);
   if (entryKey === null) {
     dispatchLedger.noteMissingId(typeof ceilingBody.caller === "string" ? ceilingBody.caller : "unknown");
@@ -1476,7 +1001,6 @@ const llmCompletionMeteredHandler: ResolverHandler = async (ctx) => {
   for (const w of [spendCurrent, spendSinceStart]) countOutcome(w.outcomes ??= {}, result, (ctx.body as LlmCompletionRequest | undefined)?.model);
   try {
     const r = result as Record<string, unknown>;
-    // An empty completion spent its tokens too, so guarantee usage: { input_tokens, output_tokens, cost_usd } for both.
     if (r.resolved === true || isEmptyCompletion(r)) {
       const usage = (r.usage && typeof r.usage === "object"
         ? r.usage
@@ -1547,8 +1071,6 @@ const resolvers = new Map<string, ResolverHandler> ([
   }) as never],
   ["llmQuotaState", (llmQuotaStateHandler) as never],
 ]);
-// Every handler reads flat fields; requests routed through discovery arrive as
-// { pointer } or { impulse: { pointer } }. Normalize once, at the router edge.
 for (const [shape, handler] of resolvers) {
   resolvers.set(shape, (ctx: Parameters<ResolverHandler>[0]) => handler({ ...ctx, body: unwrapPointerBody(ctx.body) }));
 }
@@ -1564,23 +1086,11 @@ const daemon = new VesselDaemon({
   apiKey: API_KEY,
   version: "0.2.0",
   enforceCompositionChain: false,
-  // A completion takes longer than discovery's 10 s default, which cut every LLM call routed through it. 300 s is the
-  // bound: a stuck call still ends, with a reason.
   resolveTimeoutMs: 300_000,
 });
 
 await daemon.start();
 
-// Register self-hosted vLLM models as policy arms so auto-selection can pick
-// them (idempotent — learned arm stats survive restarts). Best-effort: a policy
-// write failure must not block the vessel from serving.
-// RunPod models are excluded here and seeded below at their real price instead.
-// A RunPod endpoint reachable via VLLM_ENDPOINTS looks like any other
-// self-hosted vLLM to this path, and this path runs FIRST — so without the skip
-// it wins the race and registers metered GPU-second capacity at cost 0, which
-// ensureArmsForModels then refuses to correct because the arm already exists.
-// The 0 default is right for what it was written for (an always-on box already
-// paid for, e.g. the q3-30b tunnel instance) and wrong for scale-to-zero.
 const SELF_HOSTED_ONLY_MODELS = SELF_HOSTED_VLLM_MODELS.filter((m) => !RUNPOD_MODEL_SET.has(m));
 if (SELF_HOSTED_ONLY_MODELS.length > 0) {
   try {
@@ -1591,21 +1101,11 @@ if (SELF_HOSTED_ONLY_MODELS.length > 0) {
   }
 }
 
-// Register the RunPod Serverless models as policy arms at their WARM price.
-// Seeding at the ensureArmsForModels default of 0 would be wrong here: a 0-cost
-// arm wins the cost-discount term outright and would be picked ahead of every
-// funded arm before any reach evidence exists. That default suits an always-on
-// box already paid for; this capacity is metered per GPU-second. The arm is
-// only ever SELECTABLE while warm — see isModelWilling.
 if (RUNPOD_ENDPOINT_ID && cleanEnv(process.env.RUNPOD_API_KEY)) {
   try {
     const note = "runpod serverless (metered; gated while cold)";
     const added = await ensureArmsForModels(RUNPOD_MODELS, RUNPOD_COST_PER_MTOK, note);
     console.log(`[llm-resolver-vessel] runpod-serverless models registered as policy arms (${added} new) at ${RUNPOD_COST_PER_MTOK}/Mtok: ${RUNPOD_MODELS.join(", ")}`);
-    // Repair arms the generic self-hosted path already created at 0 before the
-    // skip above existed. Scoped to RUNPOD_MODELS so the always-on self-hosted
-    // arms — for which 0 is correct — are never touched, and one-shot because
-    // the repair rewrites the marker note it matches on.
     for (const m of RUNPOD_MODELS) {
       if (await repriceSeededArm(m, RUNPOD_COST_PER_MTOK, "self-hosted vLLM", note)) {
         console.log(`[llm-resolver-vessel] repriced '${m}' 0 -> ${RUNPOD_COST_PER_MTOK}/Mtok (was seeded cost-blind as generic self-hosted vLLM)`);
@@ -1616,21 +1116,9 @@ if (RUNPOD_ENDPOINT_ID && cleanEnv(process.env.RUNPOD_API_KEY)) {
   }
 }
 
-// Register FUNDED wire-provider models (groq, mistral) as policy arms so the
-// Thompson selector can actually route to their quota. They are in the provider
-// registry (routable via modelClientMap) but were never seeded as ARMS, so
-// selectArm never picked them as primary — under load the fleet burned the
-// rate-limited anthropic/gemini/openrouter-free arms and never reached the
-// funded capacity (observed: the hub arm flapping on gemini-2.5-* / cooling,
-// while GROQ_API_KEY + MISTRAL_API_KEY sat unused). Seed each at its published
-// per-Mtok cost so the cost-discount term is honest; only when the key is
-// present. Idempotent — learned alpha/beta survive restarts.
 const FUNDED_ARM_COST: Record<string, number> = {
   "llama-3.3-70b-versatile": 0.6, "moonshotai/kimi-k2-instruct": 1.0, "qwen/qwen3-32b": 0.5,
   "mistral-small-latest": 0.2, "codestral-latest": 0.3, "mistral-large-latest": 2.0,
-  // openrouter, published per-Mtok input rates; `:free` slugs are genuinely 0 so
-  // the cost-discount term prefers them and only escalates to paid when the free
-  // arms are cooling (their daily quota is account-wide, so they DO run out).
   "google/gemini-2.5-flash": 0.3, "openai/gpt-4o-mini": 0.15,
   "deepseek/deepseek-chat-v3-0324": 0.3,
   "nvidia/nemotron-3-ultra-550b-a55b:free": 0, "nvidia/nemotron-3-nano-30b-a3b:free": 0,
@@ -1642,20 +1130,6 @@ const FUNDED_ARM_COST: Record<string, number> = {
   "deepseek/deepseek-v4-pro-0813": 0.111, "z-ai/glm-5.3": 0.07,
   "qwen/qwen3.8-flash": 0.15, "qwen/qwen4-max": 1.425,
 };
-// DERIVE the providers to seed rather than hardcoding a list.
-//
-// This was `["groq", "mistral"]`, which excluded openrouter deliberately — at the
-// time its arms were the rate-limited ones being burned while funded capacity sat
-// idle. That reasoning inverted once openrouter became the only keyed provider:
-// its six models were routable but never ARMS, so `selectArm` could not pick any
-// of them, every unpinned call fell through to the same failover model, and the
-// live policy held SIX arms of which all six were unusable (2 anthropic
-// credit-dead, 2 chutes with no key, 1 slug the provider does not serve, 1 runpod
-// that had been removed). A selectable pool that cannot intersect the routable set
-// is not a selector — it is a single point of failure with extra steps.
-//
-// runpod-serverless is skipped here because it is seeded separately at its real
-// GPU-second-derived price; seeding it at a wire default would misprice it.
 const SEED_SKIP_PROVIDERS = new Set(["runpod-serverless"]);
 for (const provId of OPENAI_WIRE_PROVIDERS.map((pr) => pr.id).filter((id) => !SEED_SKIP_PROVIDERS.has(id))) {
   const prov = OPENAI_WIRE_PROVIDERS.find((pr) => pr.id === provId);
@@ -1680,9 +1154,6 @@ console.log(
   `[llm-resolver-vessel] started port=${PORT} providers=[${providers.join(", ") || "NONE"}] default_model=${DEFAULT_MODEL} discovery=${DISCOVERY_ENDPOINT}`,
 );
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Periodic GC (Bun 1.3.14 RSS workaround — iter-9, substrate-wide)
-// ─────────────────────────────────────────────────────────────────────────────
 const GC_INTERVAL_MS = parseInt(process.env.LLM_RESOLVER_GC_INTERVAL_MS ?? "30000", 10);
 interface BunGlobal { Bun?: { gc?: (force: boolean) => number } }
 const bunGlobal = globalThis as unknown as BunGlobal;
