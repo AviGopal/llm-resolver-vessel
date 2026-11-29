@@ -34,6 +34,13 @@ describe("the provider's answer, as a reason", () => {
     expect(reasonText(undefined)).toBe("no provider answer recorded");
     expect(reasonText({ status: 500 })).toBe("no provider answer recorded");
   });
+
+  test("[MUST-FAIL] non-finite numeric status (NaN or Infinity) is ignored", () => {
+    expect(reasonOf({ status: NaN }).status).toBeUndefined();
+    expect(reasonOf({ status: Infinity }).status).toBeUndefined();
+    expect(reasonText({ status: NaN, message: "failed" })).toBe("provider answered no status: failed");
+    expect(reasonText({ status: Infinity, message: "failed" })).toBe("provider answered no status: failed");
+  });
 });
 
 describe("the exhaustion marks", () => {
