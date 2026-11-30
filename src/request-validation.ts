@@ -24,7 +24,7 @@ export function validateCompletionRequest(body: unknown): Validation {
   return null;
 }
 
-const malformedRequestCounts: Record<string, { caller: string; task_type: string; count: number; last_execution_id?: string }> = Object.create(null) as Record<string, { caller: string; task_type: string; count: number; last_execution_id?: string }>;
+export const malformedRequestCounts: Record<string, { caller: string; task_type: string; count: number; last_execution_id?: string }> = Object.create(null) as Record<string, { caller: string; task_type: string; count: number; last_execution_id?: string }>;
 
 export function recordMalformedRequest(body: { caller?: string; task_type?: string; execution_id?: string }): void {
   const caller = body.caller ?? "unknown";

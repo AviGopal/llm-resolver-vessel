@@ -125,13 +125,15 @@ describe("MUST-FAIL — the request validator is the caller-fault classifier", (
     expect(JSON.stringify(row)).not.toMatch(/model/);
   });
 
-  test("[MUST-FAIL] accumulator does not leak Object.prototype keys", async () => {
-    const { recordMalformedRequest, malformedRequestSummary } = await seam();
-    recordMalformedRequest({ caller: "toString", task_type: "prototype" });
-    const row = malformedRequestSummary().find((r) => r.caller === "toString");
-    expect(row).toBeDefined();
-    expect(row!.count).toBe(1);
-    expect(Object.prototype.hasOwnProperty("toString:prototype")).toBe(false);
+  test("[MUST-FAIL] malformedRequestCounts accumulator is initialized with Object.create(null)", async () => {
+    const src = readFileSync(join(import.meta.dir, "request-validation.ts"), "utf8");
+    expect(src).toMatch(/malformedRequestCounts[^=]*=\s*Object\.create\(null\)/);
+    const mod = (await seam()) as any;
+    expect(mod.malformedRequestCounts).toBeDefined();
+    expect(Object.getPrototypeOf(mod.malformedRequestCounts)).toBe(null);
+    for (const k of ["toString", "constructor", "hasOwnProperty", "valueOf", "__proto__"]) {
+      expect(k in mod.malformedRequestCounts).toBe(false);
+    }
   });
 });
 
