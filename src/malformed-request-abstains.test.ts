@@ -124,6 +124,15 @@ describe("MUST-FAIL — the request validator is the caller-fault classifier", (
     expect(row!.last_execution_id).toBe("exec-2");
     expect(JSON.stringify(row)).not.toMatch(/model/);
   });
+
+  test("[MUST-FAIL] accumulator does not leak Object.prototype keys", async () => {
+    const { recordMalformedRequest, malformedRequestSummary } = await seam();
+    recordMalformedRequest({ caller: "toString", task_type: "prototype" });
+    const row = malformedRequestSummary().find((r) => r.caller === "toString");
+    expect(row).toBeDefined();
+    expect(row!.count).toBe(1);
+    expect(Object.prototype.hasOwnProperty("toString:prototype")).toBe(false);
+  });
 });
 
 describe("MUST-FAIL — the policy handler validates before it draws an arm", () => {
