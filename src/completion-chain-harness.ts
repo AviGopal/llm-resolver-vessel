@@ -47,6 +47,8 @@ export interface Chain {
   exhaustionMarks: string[];
   /** The why each of those calls passed, in the same order. */
   exhaustionWhys: string[];
+  /** The dispatch ledger stub the loaded declarations see: null-prototype, so "in" sees no inherited keys. */
+  dispatchLedger: Record<string, unknown>;
 }
 
 export function completionChain(opts: ChainOptions): Chain {
@@ -99,6 +101,8 @@ export function completionChain(opts: ChainOptions): Chain {
     admit: () => true,
     recordFallback: () => {}, recordServed: () => {}, recordFailure: () => null, recordKind: () => {},
   };
+  // Null-prototype accumulator: "in" lookups on it must not see Object.prototype keys (proto-dict).
+  const dispatchLedger: Record<string, unknown> = Object.create(null);
   const stubs: Record<string, unknown> = {
     ...providerErrors,
     servedArmOf, fallbackWalkOrder, withinCostBand, lastPolicy, costPerMtok, ECONOMY_BAND_MAX, gateLogLine, dispatchKeyOf,
@@ -127,7 +131,7 @@ export function completionChain(opts: ChainOptions): Chain {
     readMaxInputTokensPerDispatch: async () => null,
     estimateInputTokens: () => 1,
     budgetedProviderCall: async (o: { call: () => Promise<unknown> }) => ({ response: await o.call() }),
-    dispatchLedger: {},
+    dispatchLedger,
     promptCeilingRefusal: () => ({ resolved: false, prompt_ceiling: true, error: "prompt too large" }),
     dispatchBudgetRefusal: () => ({ resolved: false, dispatch_budget_exhausted: true, error: "dispatch budget" }),
     loadPolicy: async () => ({ arms: opts.models.map(([model]) => ({ model, cost_per_mtok: 1, alpha: 1, beta: 1 })) }),
@@ -152,5 +156,5 @@ export function completionChain(opts: ChainOptions): Chain {
     ...CLASS,
   ];
   const fns = loadIndexDeclarations(names, stubs, ["chargeEmptyCompletion", ...CLASS]);
-  return { fns, calls, grades, exhaustionMarks, exhaustionWhys };
+  return { fns, calls, grades, exhaustionMarks, exhaustionWhys, dispatchLedger };
 }
