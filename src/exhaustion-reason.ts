@@ -16,7 +16,7 @@ const codeOf = (e: Record<string, unknown> | undefined): string | undefined => {
 
 /** What a failed provider call said: the SDK error's status and code, and its message, redacted. */
 export const reasonOf = (err: unknown): ProviderReason => {
-  const e = typeof err === "object" && err !== null ? (err as Record<string, unknown>) : undefined;
+  const e = typeof err === "object" && err !== null && !Array.isArray(err) ? (err as Record<string, unknown>) : undefined;
   const status = typeof e?.status === "number" && Number.isFinite(e.status) ? e.status : undefined;
   const code = codeOf(e);
   return { ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code: redactedMessage(code) } : {}), message: redactedMessage(err) };
@@ -24,7 +24,7 @@ export const reasonOf = (err: unknown): ProviderReason => {
 
 /** A reason as one line; a result with none (a refusal, a cooling lane) says so. */
 export const reasonText = (r: unknown): string => {
-  const x = typeof r === "object" && r !== null ? (r as Partial<ProviderReason>) : undefined;
+  const x = typeof r === "object" && r !== null && !Array.isArray(r) ? (r as Partial<ProviderReason>) : undefined;
   if (typeof x?.message !== "string") return "no provider answer recorded";
   return `provider answered ${typeof x.status === "number" && Number.isFinite(x.status) ? x.status : "no status"}${typeof x.code === "string" ? ` ${x.code}` : ""}: ${x.message}`;
 };

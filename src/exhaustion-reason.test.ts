@@ -41,6 +41,18 @@ describe("the provider's answer, as a reason", () => {
     expect(reasonText({ status: NaN, message: "failed" })).toBe("provider answered no status: failed");
     expect(reasonText({ status: Infinity, message: "failed" })).toBe("provider answered no status: failed");
   });
+
+  test("[MUST-FAIL] reasonOf does not read status or code off an array", () => {
+    const err: unknown = Object.assign(["quota exceeded"], { status: 429, code: "insufficient_quota" });
+    const r = reasonOf(err);
+    expect(r.status).toBeUndefined();
+    expect(r.code).toBeUndefined();
+  });
+
+  test("[MUST-FAIL] reasonText does not read a message off an array", () => {
+    const reason: unknown = Object.assign([], { message: "not an answer" });
+    expect(reasonText(reason)).toBe("no provider answer recorded");
+  });
 });
 
 describe("the exhaustion marks", () => {
