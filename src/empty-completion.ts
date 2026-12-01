@@ -26,7 +26,7 @@ export function isBlankText(content: unknown): boolean {
 /** Whether a provider message carries reasoning. Only the boolean leaves this function: reasoning
  * text is never copied into a result or an error. */
 export function reasoningPresent(message: unknown): boolean {
-  if (!message || typeof message !== "object") return false;
+  if (!message || typeof message !== "object" || Array.isArray(message)) return false;
   const m = message as Record<string, unknown>;
   for (const k of ["reasoning", "reasoning_content"]) {
     if (typeof m[k] === "string" && (m[k] as string).trim().length > 0) return true;

@@ -21,8 +21,17 @@
 // The code under test is index.ts's own (completion-chain-harness.ts loads it from the syntax tree).
 import { describe, expect, test } from "bun:test";
 import { completionChain, textTurn } from "./completion-chain-harness";
+import { reasoningPresent } from "./empty-completion";
 import { isFailoverError } from "./provider-errors";
 import { classifyStandingError } from "./provider-standing";
+
+describe("MUST-FAIL: reasoningPresent rejects array messages", () => {
+  test("[MUST-FAIL] reasoningPresent rejects arrays", () => {
+    const arr = Object.assign([], { reasoning: "thought" });
+    expect(reasoningPresent(arr)).toBe(false);
+    expect(reasoningPresent([])).toBe(false);
+  });
+});
 
 const X = "x/free-arm:free";
 const Y = "y/paid-arm";
