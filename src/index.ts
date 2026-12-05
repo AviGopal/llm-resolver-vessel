@@ -722,7 +722,7 @@ const walkFallbackModels = async (
     if (fb.resolved === true) {
       clearExhausted(providerKeyOf(client));
       providerStanding.recordFallback(fromModel, fbModel);
-      return withEmptyArms({ ...fb, fallback_from: fromModel, served_model: fbModel }, empties);
+      return withEmptyArms({ ...fb, model: fbModel, fallback_from: fromModel, served_model: fbModel }, empties);
     }
     if (isEmptyCompletion(fb)) {
       empties.push(...emptyArmsOf(fb));
@@ -877,7 +877,13 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
   }
   const result = await llmCompletionHandler({ ...ctx, body: { ...body, model: sel.model } } as never);
   try {
-    (result as Record<string, unknown>).model_selection = sel.meta;
+    const resObj = result as Record<string, unknown>;
+    if (pinnedModel !== undefined && sel.model !== pinnedModel && resObj.resolved === true && resObj.fallback_from === undefined) {
+      resObj.fallback_from = pinnedModel;
+      resObj.served_model = sel.model;
+      resObj.model = sel.model;
+    }
+    resObj.model_selection = sel.meta;
     const gateLine = gateLogLine(providerStanding.providerOf(sel.model), sel.model, sel.meta, result as Record<string, unknown>);
     if (gateLine) console.log(gateLine);
     const DRAFTING_TASK_TYPES = new Set(["feature_compose", "patch_with_tools"]);
@@ -1008,7 +1014,8 @@ const llmCompletionMeteredHandler: ResolverHandler = async (ctx) => {
       const body = ctx.body as LlmCompletionRequest;
       const model = typeof r.served_model === "string" && r.served_model.length > 0
         ? r.served_model
-        : (typeof r.model === "string" ? r.model : String(body.model ?? DEFAULT_MODEL));
+        : (typeof r.model === "string" && r.model.length > 0 ? r.model : String(body.model ?? DEFAULT_MODEL));
+      if (r.resolved === true) r.served_model = model;
       const rawIn = Number(usage.input_tokens ?? 0);
       const inTok = Number.isFinite(rawIn) && rawIn > 0 ? rawIn : estimateInputTokens(body.prompt, body.system, body.tools);
       const rawOut = Number(usage.output_tokens ?? 0);
