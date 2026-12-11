@@ -85,7 +85,7 @@ const OPENAI_WIRE_PROVIDERS: OpenAiWireProvider[] = [
     models: ["llama-3.3-70b-versatile", "moonshotai/kimi-k2-instruct", "qwen/qwen3-32b"] },
   { id: "mistral", baseURL: "https://api.mistral.ai/v1", apiKeyEnv: "MISTRAL_API_KEY",
     models: ["mistral-small-latest", "codestral-latest", "mistral-large-latest"] },
-  { id: "openrouter", baseURL: "https://openrouter.ai/api/v1", apiKeyEnv: "OPENROUTER_API_KEY",
+  { id: "openrouter", baseURL: process.env.OPENROUTER_BASE_URL?.trim() || "https://openrouter.ai/api/v1", apiKeyEnv: "OPENROUTER_API_KEY",
     models: ["google/gemini-2.5-flash", "openai/gpt-4o-mini", "deepseek/deepseek-chat-v3-0324",
              "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3-nano-30b-a3b:free",
              "cohere/north-mini-code:free",
@@ -102,6 +102,9 @@ const OPENAI_WIRE_PROVIDERS: OpenAiWireProvider[] = [
                 "google/gemini-3.8-flash", "google/gemini-4-hydrogen", "google/gemini-4-carbon",
                 "google/gemini-4-neon", "deepseek/deepseek-v4-pro-0813", "z-ai/glm-5.3",
                 "qwen/qwen3.8-flash", "qwen/qwen4-max"] },
+  { id: "chutes", baseURL: process.env.CHUTES_BASE_URL?.trim() || "https://llm.chutes.ai/v1", apiKeyEnv: "CHUTES_API_KEY",
+    models: ["zai-org/GLM-5.3", "deepseek-ai/DeepSeek-V4.1-Flash-1017", "deepseek-ai/DeepSeek-V4-Pro-0813",
+             "moonshotai/Kimi-K2.6-TEE", "moonshotai/Kimi-K2.7-Code", "zai-org/GLM-5.2-TEE", "Qwen/Qwen3.8-Max-0902"] },
   { id: "google", baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/", apiKeyEnv: "GOOGLE_API_KEY",
     models: ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3-flash-preview"] },
   ...(RUNPOD_ENDPOINT_ID ? [{
@@ -160,8 +163,10 @@ const syncTurn = makeLatest();
 async function syncCompletionAdvertisement(): Promise<void> {
   const shapes = ["llmModelPolicy", "llmModelPolicy_write", "llmQuotaState", "llmSpendSummary"];
   const ticket = syncTurn.begin();
+  const gate = await readGateParams().catch(() => ({ creditFailures: 2, windowMs: 7_200_000 }));
+  const ungated = (m: string): boolean => typeof providerStanding.gateFor !== "function" || providerStanding.gateFor(m, Date.now(), gate) === null;
   const drawable = LLM_PINNED_PROVIDER ? hasCompletionQuota()
-    : await loadPolicy().then((p) => completionQuota(p.arms.map((a) => a.model), isModelWilling)).catch(() => hasCompletionQuota());
+    : await loadPolicy().then((p) => completionQuota(p.arms.map((a) => a.model), isModelWilling) && completionQuota(p.arms.filter((a) => ungated(a.model)).map((a) => a.model), isModelWilling)).catch(() => hasCompletionQuota());
   if (!syncTurn.isLatest(ticket)) return;
   const resyncIn = nextResyncInMs(drawable, Date.now(), timedExpiries([...exhaustedUntil, ...modelExhaustedUntil], heldUntilServed));
   const quota = advertiseQuota(drawable, resyncIn !== null, () => hasCompletionQuota());
@@ -622,14 +627,21 @@ function isModelWilling(model: string): boolean {
 }
 
 const hasCompletionQuota = (): boolean => {
+  const p = typeof lastPolicy === "function" ? lastPolicy() : null;
+  const cf = p?.provider_gate_credit_402s, wm = p?.provider_gate_window_ms;
+  const gate = {
+    creditFailures: typeof cf === "number" && Number.isInteger(cf) && cf >= 1 ? cf : 2,
+    windowMs: typeof wm === "number" && Number.isFinite(wm) && wm >= 1000 ? wm : 7_200_000,
+  };
+  const ungated = (m: string): boolean => typeof providerStanding.gateFor !== "function" || providerStanding.gateFor(m, Date.now(), gate) === null;
   if (LLM_PINNED_PROVIDER) {
     if (LLM_PINNED_PROVIDER === "anthropic") return anthropic !== null && !inCooldown("anthropic");
     if (LLM_PINNED_PROVIDER === "openai") return openaiClient !== null && !inCooldown("openai");
-    const pinned = OPENAI_WIRE_PROVIDERS.find((p) => p.id === LLM_PINNED_PROVIDER);
-    return pinned ? pinned.models.some((m) => modelClientMap.has(m) && !inModelCooldown(m)) : false;
+    const pinned = OPENAI_WIRE_PROVIDERS.find((pr) => pr.id === LLM_PINNED_PROVIDER);
+    return pinned ? pinned.models.some((m) => modelClientMap.has(m) && !inModelCooldown(m) && ungated(m)) : false;
   }
   return (
-    [...modelClientMap.keys()].some((m) => !inModelCooldown(m)) ||
+    [...modelClientMap.keys()].some((m) => !inModelCooldown(m) && ungated(m)) ||
     (anthropic !== null && !inCooldown("anthropic")) ||
     (openaiClient !== null && !inCooldown("openai"))
   );
@@ -701,6 +713,10 @@ const walkFallbackModels = async (
     "qwen/qwen3.8-flash",
     "anthropic/claude-haiku-5.5",
     "openai/gpt-6-luna",
+    "zai-org/GLM-5.3",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "moonshotai/Kimi-K2.6-TEE",
+    "zai-org/GLM-5.2-TEE",
   ];
   const tried = new Set<string>([fromModel, ...empties]);
   const gate = await readGateParams();
@@ -873,7 +889,14 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
       markExhausted("openai", `refused by the dispatch's choice: ${choice.refuse}`);
       return { resolved: false, shape: "llmCompletion", error: choice.refuse };
     }
-    return llmCompletionHandler(ctx);
+    const lr = await llmCompletionHandler({ ...ctx, body: { ...body, model: choice.dial } } as never);
+    const lrObj = lr as Record<string, unknown>;
+    if (pinnedModel !== undefined && choice.dial !== pinnedModel && lrObj?.resolved === true && lrObj.fallback_from === undefined) {
+      lrObj.fallback_from = pinnedModel;
+      lrObj.served_model = choice.dial;
+      lrObj.model = choice.dial;
+    }
+    return lr;
   }
   const result = await llmCompletionHandler({ ...ctx, body: { ...body, model: sel.model } } as never);
   try {
@@ -1136,6 +1159,8 @@ const FUNDED_ARM_COST: Record<string, number> = {
   "google/gemini-4-carbon": 2, "google/gemini-4-neon": 3,
   "deepseek/deepseek-v4-pro-0813": 0.111, "z-ai/glm-5.3": 0.07,
   "qwen/qwen3.8-flash": 0.15, "qwen/qwen4-max": 1.425,
+  "zai-org/GLM-5.3": 0.25, "deepseek-ai/DeepSeek-V4.1-Flash-1017": 0.15, "deepseek-ai/DeepSeek-V4-Pro-0813": 0.4,
+  "moonshotai/Kimi-K2.6-TEE": 0.3, "moonshotai/Kimi-K2.7-Code": 0.3, "zai-org/GLM-5.2-TEE": 0.25, "Qwen/Qwen3.8-Max-0902": 0.3,
 };
 const SEED_SKIP_PROVIDERS = new Set(["runpod-serverless"]);
 for (const provId of OPENAI_WIRE_PROVIDERS.map((pr) => pr.id).filter((id) => !SEED_SKIP_PROVIDERS.has(id))) {

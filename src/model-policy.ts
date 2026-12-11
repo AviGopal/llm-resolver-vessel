@@ -192,6 +192,13 @@ export const MODEL_COST_PER_MTOK: Readonly<Record<string, number>> = {
   "gemini-2.5-flash-lite": 0.10,
   "gemini-3-flash-preview": 0.30,
   "z-ai/glm-5.3": 0.60,
+  "zai-org/GLM-5.3": 0.25,
+  "zai-org/GLM-5.2-TEE": 0.25,
+  "deepseek-ai/DeepSeek-V4.1-Flash-1017": 0.15,
+  "deepseek-ai/DeepSeek-V4-Pro-0813": 0.40,
+  "moonshotai/Kimi-K2.6-TEE": 0.30,
+  "moonshotai/Kimi-K2.7-Code": 0.30,
+  "Qwen/Qwen3.8-Max-0902": 0.30,
   "z-ai/glm-5.3-flash": 0.15,
   "qwen/qwen3.8-flash": 0.20,
   "qwen/qwen3-32b": 0.20,
@@ -475,7 +482,7 @@ export async function repriceSeededArm(
 export function providerFor(modelId: string): string {
   if (modelId.startsWith("claude")) return "anthropic";
   if (modelId.startsWith("gemini")) return "google";
-  if (modelId.endsWith("-TEE")) return "chutes";
+  if (modelId.endsWith("-TEE") || modelId.startsWith("zai-org/") || modelId.startsWith("deepseek-ai/") || modelId.startsWith("Qwen/") || modelId.startsWith("moonshotai/Kimi-")) return "chutes";
   if (modelId.includes("/")) return "openrouter";
   return "unknown";
 }

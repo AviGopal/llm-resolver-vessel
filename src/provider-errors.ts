@@ -65,6 +65,10 @@ export const isPermanentModelError = (e: unknown): boolean => {
   return (
     (/(?:^|[^0-9])404(?:[^0-9]|$)/.test(m) &&
       (m.includes("unavailable") ||
+        m.includes("no longer available") ||
+        m.includes("no provider serves") ||
+        m.includes("does not exist") ||
+        m.includes("no such model") ||
         m.includes("paid") ||
         m.includes("use this slug") ||
         m.includes("no endpoints"))) ||

@@ -297,4 +297,62 @@ describe("Fix 3: SOTA default fallback preference when policy.fallback_order is 
     expect(r.content).toBe("qwen explicit answer");
     expect(chain.calls).toEqual(["deepseek/deepseek-v4-pro-0813", "qwen/qwen3.8-flash"]);
   });
+
+  test("[MUST-FAIL] permanent OpenRouter 404 model unavailability and Chutes wire provider registration", () => {
+    const msg = "404 google/gemini-2.5-flash is no longer available on OpenRouter: no provider serves this model anymore";
+    expect(providerErrors.isPermanentModelError(msg)).toBe(true);
+    expect(providerErrors.isExhaustedProviderError(msg)).toBe(true);
+    const { OPENAI_WIRE_PROVIDERS } = loadIndexDeclarations(["OPENAI_WIRE_PROVIDERS"], {
+      RUNPOD_ENDPOINT_ID: undefined,
+      RUNPOD_MODELS: [],
+    }) as {
+      OPENAI_WIRE_PROVIDERS: Array<{ id: string; apiKeyEnv: string; models: string[] }>;
+    };
+    const chutes = OPENAI_WIRE_PROVIDERS.find((p) => p.id === "chutes");
+    expect(chutes).toBeDefined();
+    expect(chutes?.apiKeyEnv).toBe("CHUTES_API_KEY");
+    expect(chutes?.models).toContain("zai-org/GLM-5.3");
+  });
+
+  test("[MUST-FAIL] credit-gated wire provider does not keep llm_completion advertised via untouched frontier paid arms", async () => {
+    const { ProviderStandingTracker } = await import("./provider-standing");
+    const ad = await import("./advertisement-resume");
+    const standing = new ProviderStandingTracker();
+    const ECON = "google/gemini-3.8-flash";
+    const FRONTIER = "anthropic/claude-opus-5.5";
+    const FREE = "nvidia/nemotron-3-ultra-550b-a55b:free";
+    standing.registerModels("openrouter", [ECON, FRONTIER, FREE]);
+    const now = Date.now();
+    standing.recordFailure("openrouter", ECON, "402 Insufficient credits", now - 2000);
+    standing.recordFailure("openrouter", ECON, "402 Insufficient credits", now - 1000);
+    const client = { baseURL: "https://openrouter.ai/api/v1" };
+    const cooled = new Set([ECON, FREE]);
+    const advertisedShapes: string[][] = [];
+    const fns = loadIndexDeclarations(["hasCompletionQuota", "syncCompletionAdvertisement"], {
+      LLM_PINNED_PROVIDER: null,
+      OPENAI_WIRE_PROVIDERS: [],
+      modelClientMap: new Map([[ECON, client], [FRONTIER, client], [FREE, client]]),
+      anthropic: null,
+      openaiClient: null,
+      inCooldown: () => false,
+      inModelCooldown: (m: string) => cooled.has(m),
+      isModelWilling: (m: string) => !cooled.has(m),
+      lastPolicy: () => null,
+      loadPolicy: async () => ({ arms: [{ model: ECON }, { model: FRONTIER }, { model: FREE }] }),
+      readGateParams: async () => ({ creditFailures: 2, windowMs: 7_200_000 }),
+      providerStanding: standing,
+      syncTurn: ad.makeLatest(),
+      exhaustedUntil: new Map(),
+      modelExhaustedUntil: new Map([[ECON, now + 600_000], [FREE, now + 600_000]]),
+      heldUntilServed: new Set([ECON, FREE]),
+      completionAdvertised: true,
+      scheduleAdvertisementResume: () => {},
+      daemon: { setShapes: async (s: string[]) => { advertisedShapes.push(s); } },
+      console: { log() {}, warn() {}, error() {} },
+      ...ad,
+    });
+    expect(fns.hasCompletionQuota()).toBe(false);
+    await fns.syncCompletionAdvertisement();
+    expect(advertisedShapes.at(-1)).not.toContain("llm_completion");
+  });
 });
