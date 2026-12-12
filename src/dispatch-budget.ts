@@ -145,22 +145,20 @@ export function dispatchBudgetRefusal(
 }
 
 /**
- * Runs one provider call under the dispatch budget: check, reserve the estimate, call, settle the
- * reservation to the reported input tokens (refund on throw). With no id it is a plain call.
+ * Runs one provider call with honest per-dispatch input-token metering: reserve the estimate,
+ * call, settle the reservation to the reported input tokens (refund on throw). Never refuses
+ * calls in code (Law 4: no in-code spend caps or token refusal gates).
  */
 export async function budgetedProviderCall<T>(args: {
   ledger: DispatchLedger;
   id: string | null;
   estimate: number;
-  readCap: () => Promise<number>;
+  readCap?: () => Promise<number>;
   call: () => Promise<T>;
   inputTokensOf: (response: T) => number;
-}): Promise<{ refused: DispatchBudgetVerdict } | { response: T }> {
+}): Promise<{ response: T }> {
   const { ledger, id, estimate } = args;
   if (id === null) return { response: await args.call() };
-  const cap = await args.readCap();
-  const verdict = checkDispatchBudget(ledger, id, estimate, cap);
-  if (verdict) return { refused: verdict };
   ledger.charge(id, estimate);
   let response: T;
   try {

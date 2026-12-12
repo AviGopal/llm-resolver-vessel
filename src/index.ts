@@ -292,7 +292,6 @@ async function anthropicCreditFallback(
     messages.push({ role: "user", content: body.prompt ?? "" });
     const budgeted = await budgetedProviderCall({
       ledger: dispatchLedger, id: dispatchKeyOf(body), estimate: estimateInputTokens(messages),
-      readCap: readMaxInputTokensPerDispatch,
       call: () => client.chat.completions.create({
         model: fallbackModel,
         max_tokens: maxTokens,
@@ -300,7 +299,6 @@ async function anthropicCreditFallback(
       }),
       inputTokensOf: (c) => c.usage?.prompt_tokens ?? 0,
     });
-    if ("refused" in budgeted) return dispatchBudgetRefusal(body, fallbackModel, budgeted.refused);
     const completion = budgeted.response;
     const content = completion.choices?.[0]?.message?.content ?? "";
     if (isBlankText(completion.choices?.[0]?.message?.content)) {
@@ -353,7 +351,6 @@ async function resolveWithAnthropicUnobserved(body: LlmCompletionRequest): Promi
     try {
       const budgeted = await budgetedProviderCall({
         ledger: dispatchLedger, id: dispatchKeyOf(body), estimate: estimateInputTokens(body.system, userContent),
-        readCap: readMaxInputTokensPerDispatch,
         call: () => anthropic!.messages.create({
           model, max_tokens: maxTokens,
           ...cachedSystem(body.system),
@@ -361,7 +358,6 @@ async function resolveWithAnthropicUnobserved(body: LlmCompletionRequest): Promi
         }),
         inputTokensOf: anthropicInputTokens,
       });
-      if ("refused" in budgeted) return dispatchBudgetRefusal(body, model, budgeted.refused);
       const response = budgeted.response;
       const content = response.content
         .filter((b) => b.type === "text")
@@ -412,7 +408,6 @@ async function resolveWithOpenAIUnobserved(body: LlmCompletionRequest, client: O
     try {
       const budgeted = await budgetedProviderCall({
         ledger: dispatchLedger, id: dispatchKeyOf(body), estimate: estimateInputTokens(systemMessages, body.prompt),
-        readCap: readMaxInputTokensPerDispatch,
         call: () => client.chat.completions.create({
           model,
           max_tokens: maxTokens,
@@ -420,7 +415,6 @@ async function resolveWithOpenAIUnobserved(body: LlmCompletionRequest, client: O
         }),
         inputTokensOf: (c) => c.usage?.prompt_tokens ?? 0,
       });
-      if ("refused" in budgeted) return dispatchBudgetRefusal(body, model, budgeted.refused);
       const response = budgeted.response;
       const content = response.choices[0]?.message?.content ?? "";
       const finishReason = response.choices[0]?.finish_reason as string | null | undefined;
@@ -1021,9 +1015,6 @@ const llmCompletionMeteredHandler: ResolverHandler = async (ctx) => {
   const entryKey = dispatchKeyOf(ceilingBody);
   if (entryKey === null) {
     dispatchLedger.noteMissingId(typeof ceilingBody.caller === "string" ? ceilingBody.caller : "unknown");
-  } else {
-    const over = checkDispatchBudget(dispatchLedger, entryKey, entryEstimate, await readMaxInputTokensPerDispatch());
-    if (over) return dispatchBudgetRefusal(ceilingBody, typeof ceilingBody.model === "string" && ceilingBody.model.length > 0 ? ceilingBody.model : "auto", over);
   }
   const result = await llmCompletionWithPolicyHandler(ctx);
   rollSpendWindow(Date.now());
@@ -1105,11 +1096,66 @@ for (const [shape, handler] of resolvers) {
   resolvers.set(shape, (ctx: Parameters<ResolverHandler>[0]) => handler({ ...ctx, body: unwrapPointerBody(ctx.body) }));
 }
 
+const LLM_COMPLETION_INPUT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  required: ["prompt"],
+  properties: {
+    prompt: { type: "string", minLength: 1 },
+    system: { type: "string" },
+    model: { type: "string" },
+    max_tokens: { type: "number" },
+    task_type: { type: "string" },
+    caller: { type: "string" },
+    dispatch_id: { type: "string" },
+    execution_id: { type: "string" },
+  },
+};
+
+const LLM_SHAPE_INPUTS: Record<string, Record<string, unknown>> = {
+  llm_completion: LLM_COMPLETION_INPUT_SCHEMA,
+  llmCompletion: LLM_COMPLETION_INPUT_SCHEMA,
+  llmModelPolicy: { type: "object", properties: {} },
+  llmModelPolicy_write: {
+    type: "object",
+    properties: {
+      cost_weight: { type: "number" },
+      max_input_tokens: { type: ["number", "null"] },
+      max_input_tokens_per_dispatch: { type: ["number", "null"] },
+      fallback_order: { type: ["array", "null"], items: { type: "string" } },
+      denied_models: { type: ["array", "null"], items: { type: "string" } },
+      arms: { type: "array", items: { type: "object" } },
+    },
+  },
+  llmQuotaState: { type: "object", properties: {} },
+  llmSpendSummary: { type: "object", properties: {} },
+};
+
+const LLM_SHAPE_DESCRIPTIONS: Record<string, string> = {
+  llm_completion: "Generate an LLM completion via the configured model policy and provider failover chain.",
+  llmCompletion: "Alias for llm_completion: generate an LLM completion via the configured model policy.",
+  llmModelPolicy: "Read the active LLM model routing policy, arm posteriors, fallback order, and cost weights.",
+  llmModelPolicy_write: "Update LLM model routing policy parameters (cost_weight, fallback_order, denied_models, arms).",
+  llmQuotaState: "Read current LLM provider availability, cooldowns, and standing gates.",
+  llmSpendSummary: "Read metered LLM call counts, token totals, spend windows, and per-dispatch token telemetry.",
+};
+
+const LLM_SHAPE_ANSWERS: Record<string, string> = {
+  llm_completion: "llmCompletion",
+  llmCompletion: "llmCompletion",
+  llmModelPolicy: "llmModelPolicy",
+  llmModelPolicy_write: "llmModelPolicyWriteResult",
+  llmQuotaState: "llmQuotaState",
+  llmSpendSummary: "llmSpendSummary",
+};
+
 const daemon = new VesselDaemon({
   port: PORT,
   vesselId: VESSEL_ID,
   vesselName: "LLM Resolver Vessel",
   shapes: ["llm_completion", "llmCompletion", "llmModelPolicy", "llmModelPolicy_write", "llmQuotaState", "llmSpendSummary"],
+  shapeInputs: LLM_SHAPE_INPUTS,
+  shapeDescriptions: LLM_SHAPE_DESCRIPTIONS,
+  shapeAnswers: LLM_SHAPE_ANSWERS,
   executor,
   resolvers,
   discoveryEndpoint: DISCOVERY_ENDPOINT,
