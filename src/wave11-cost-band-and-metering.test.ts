@@ -99,6 +99,7 @@ describe("Wave 11A: pricing, cost-banded fallback, bare-400 failover & probe hyg
       selectArm: async () => null,
       decideLastResort: () => ({ refuse: "none willing" }),
       markExhausted: () => {},
+      recordPinnedOutcome: () => {},
       console: { log() {}, warn() {}, error() {} },
     });
     expect((fns.PROBE_BODY as { max_tokens: number }).max_tokens).toBe(256);
@@ -203,6 +204,7 @@ describe("Wave 11A: pricing, cost-banded fallback, bare-400 failover & probe hyg
       },
       decideLastResort: () => ({ refuse: "should not be reached for economy pin" }),
       markExhausted: (lane: string) => { cooledLanes.push(lane); },
+      recordPinnedOutcome: () => {},
       console: { log() {}, warn() {}, error() {} },
     });
     const res = await fns.llmCompletionWithPolicyHandler({ body: { type: "llm_completion", prompt: "hi", model: "google/gemini-3.8-flash" } });
@@ -242,6 +244,7 @@ describe("Wave 11A: pricing, cost-banded fallback, bare-400 failover & probe hyg
       selectArm: async () => null,
       decideLastResort: () => ({ refuse: "none" }),
       markExhausted: () => {},
+      recordPinnedOutcome: () => {},
       console: { log() {}, warn() {}, error() {} },
     });
     const claudeRes = await fns.llmCompletionWithPolicyHandler({ body: { type: "llm_completion", prompt: "hi", model: "anthropic/claude-sonnet-5" } });

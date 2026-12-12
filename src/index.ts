@@ -652,14 +652,31 @@ const scheduleAdvertisementResume = makeResumeScheduler({
   sync: () => void syncCompletionAdvertisement(),
 });
 const markModelExhausted = (m: string, why: string, ms: number = EXHAUSTION_COOLDOWN_MS, held = false): void => {
+  const effectiveHeld = held && !/timed out|timeouterror|empty\/error/i.test(why);
   const { until, changed } = markedUntil(modelExhaustedUntil.get(m), Date.now(), ms);
   if (!changed) return;
   modelExhaustedUntil.set(m, until);
-  console.warn(`[llm-resolver-vessel] model '${m}' marked exhausted — cooling down ${Math.round(ms / 1000)}s${held ? ", then held until a probe is served" : ""} — ${why}`);
-  if (held) heldUntilServed.add(m);
+  console.warn(`[llm-resolver-vessel] model '${m}' marked exhausted — cooling down ${Math.round(ms / 1000)}s${effectiveHeld ? ", then held until a probe is served" : ""} — ${why}`);
+  if (effectiveHeld) heldUntilServed.add(m);
   void syncCompletionAdvertisement();
-  if (held) scheduleProbe(m, ms);
+  if (effectiveHeld) scheduleProbe(m, ms);
   else scheduleAdvertisementResume(ms);
+};
+
+const emptyStreakByModel = new Map<string, number>();
+const noteEmptyOrError = (m: string, why: string): void => {
+  const n = (emptyStreakByModel.get(m) ?? 0) + 1;
+  emptyStreakByModel.set(m, n);
+  if (n >= 2) {
+    emptyStreakByModel.delete(m);
+    const err = `consecutive ${n}x ${why}`;
+    markModelExhausted(m, reasonText(err), modelCooldownMsFor(m, err), false);
+  }
+};
+const clearEmptyStreak = (m: string): void => { emptyStreakByModel.delete(m); };
+const recordPinnedOutcome = (res: Record<string, unknown>, taskType: string | undefined): void => {
+  const emptyArms = Array.isArray(res._empty_arms) ? (res._empty_arms as string[]) : [];
+  for (const ea of emptyArms) void chargeEmptyCompletion(ea, taskType);
 };
 
 const PROBE_BODY = { type: "llm_completion", prompt: "Reply with OK.", max_tokens: 256 } as const;
@@ -769,8 +786,10 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
     if (isEmptyCompletion(r)) {
       empties.push(...emptyArmsOf(r));
       const emptyReason = `empty/error completion (stop_reason=${String(r.stop_reason ?? "null")}, tokens=${String(r.completion_tokens ?? 0)}, reasoning=${Boolean(r.reasoning_present)})`;
+      noteEmptyOrError(model, emptyReason);
       return (await walkFallbackModels(body, model, empties, emptyReason)) ?? withEmptyArms(r, empties);
     }
+    if (r.resolved === true) clearEmptyStreak(model);
     if (r.resolved === true || !isFailoverError(r.error)) return withEmptyArms(r, empties);
     markModelExhausted(model, reasonText(r.provider_reason), modelCooldownMsFor(model, r.error), holdsUntilServed(r.error));
     const walked = await walkFallbackModels(body, model, empties);
@@ -785,8 +804,10 @@ const llmCompletionHandler: ResolverHandler = async (ctx) => {
     if (isEmptyCompletion(r)) {
       empties.push(...emptyArmsOf(r));
       const emptyReason = `empty/error completion (stop_reason=${String(r.stop_reason ?? "null")}, tokens=${String(r.completion_tokens ?? 0)}, reasoning=${Boolean(r.reasoning_present)})`;
+      noteEmptyOrError(model, emptyReason);
       return (await walkFallbackModels(body, model, empties, emptyReason)) ?? withEmptyArms(r, empties);
     }
+    if (r.resolved === true) clearEmptyStreak(model);
     if (r.resolved === true || !isFailoverError(r.error)) return r;
     markModelExhausted(model, reasonText(r.provider_reason), modelCooldownMsFor(model, r.error), holdsUntilServed(r.error));
     const walked = await walkFallbackModels(body, model, empties);
@@ -857,7 +878,11 @@ const llmCompletionWithPolicyHandler: ResolverHandler = async (ctx) => {
     const wireLive = wireClient !== undefined && !inModelCooldown(pm) && !inCooldown(providerKeyOf(wireClient)) && !isDenied(pm) && !isRunpodCold(pm);
     const prov = wireClient || (pm.includes("/") && !pm.toLowerCase().startsWith("anthropic/")) ? null : pickProvider(pm, body.provider);
     const provLive = prov !== null && !inCooldown(prov) && !inModelCooldown(pm) && !isDenied(pm);
-    if (wireLive || provLive) return llmCompletionHandler(ctx);
+    if (wireLive || provLive) {
+      const res = await llmCompletionHandler(ctx) as Record<string, unknown>;
+      recordPinnedOutcome(res, body.task_type);
+      return res;
+    }
     // pinned arm is dry → drop the pin and select a live arm by policy below.
   }
   const policyForWilling = await loadPolicy();

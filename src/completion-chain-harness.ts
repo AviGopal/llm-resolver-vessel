@@ -146,6 +146,7 @@ export function completionChain(opts: ChainOptions): Chain {
   try { Object.assign(stubs, require("./stop-reason")); } catch { /* an earlier revision */ }
   if (opts.completionHandler) stubs.llmCompletionHandler = opts.completionHandler;
   const CLASS = ["holdsUntilServed", "isRateLimitError", "isHardExhaustedError"];
+  const STREAK = ["emptyStreakByModel", "noteEmptyOrError", "clearEmptyStreak", "recordPinnedOutcome"];
   const names = [
     "llmCompletionWithPolicyHandler",
     ...(opts.completionHandler ? [] : ["llmCompletionHandler"]),
@@ -154,7 +155,8 @@ export function completionChain(opts: ChainOptions): Chain {
     // the refusal class the mark sites pass on (held until served, or timed), as index.ts declares it, at a revision
     // that has it
     ...CLASS,
+    ...STREAK,
   ];
-  const fns = loadIndexDeclarations(names, stubs, ["chargeEmptyCompletion", ...CLASS]);
+  const fns = loadIndexDeclarations(names, stubs, ["chargeEmptyCompletion", ...CLASS, ...STREAK]);
   return { fns, calls, grades, exhaustionMarks, exhaustionWhys, dispatchLedger };
 }

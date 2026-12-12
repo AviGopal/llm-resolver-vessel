@@ -127,6 +127,7 @@ function hygieneChain(opts: HygieneChainOptions) {
   const fns = loadIndexDeclarations(
     [
       "holdsUntilServed", "isRateLimitError", "isHardExhaustedError",
+      "emptyStreakByModel", "noteEmptyOrError", "clearEmptyStreak",
       "llmCompletionHandler", "walkFallbackModels", "resolveWithOpenAI", "resolveWithOpenAIUnobserved",
     ],
     stubs,

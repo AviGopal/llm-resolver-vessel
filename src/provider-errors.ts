@@ -130,7 +130,7 @@ export const isUnreachableProviderError = (e: unknown): boolean => {
     // returns 530 (added 2026-07-31 — a dead q3-32b pod was returning 530, which
     // matched none of these, so it never cooled and the MAB re-sampled it every
     // draw, burning a timeout each time; now it auto-cools like credit exhaustion).
-    /(?:^|[^0-9])(?:502|503|504|52[0-7]|530)(?:[^0-9]|$)/.test(m)
+    /(?:^|[^0-9])(?:500|502|503|504|52[0-7]|530)(?:[^0-9]|$)/.test(m)
   );
 };
 
